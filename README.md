@@ -254,7 +254,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File native\build-release.ps1
 
 **入口**：「关于」页 →「诊断日志」→「导出诊断日志（ZIP）」。选择保存位置后，会把最近一次启动失败会话打包成 ZIP；`failed_at`（支持多种时间格式）决定选取哪个会话，同秒时按文件 mtime、会话 ID 依次判定。
 
-**包含文件**：`README.txt`、`manifest.json`（含全部文件清单、大小与 SHA-256；自身哈希按 sha256 字段填固定占位符时的规范化 JSON 计算）、`missing.txt`（仅缺失时）、`events.jsonl`、`worker.json`、`failure.json`、`inputs/metadata.json`、`bridge.jsonl`、`attempt-2/worker.json`、`attempt-2/inputs/metadata.json`、`agent/*.log`、`devtools/*.log`、`ui-log.txt`。`events.jsonl` / `bridge.jsonl` 优先取会话的 `observation/` 目录，不存在时回退到会话根目录；agent 日志按文件身份去重，时间窗为失败时间前 60 分钟到后 15 分钟。
+**包含文件**：`README.txt`、`manifest.json`（含全部文件清单、大小与 SHA-256；自身哈希按 sha256 字段填固定占位符时的规范化 JSON 计算）、`missing.txt`（仅缺失时）、`environment.json`、`runtime-files.json`、`bundle.json`、`processes.json`、`ports.json`、`events.jsonl`、`worker.json`、`failure.json`、`inputs/metadata.json`、`bridge.jsonl`、`attempt-2/worker.json`、`attempt-2/inputs/metadata.json`、`agent/*.log`、`devtools/*.log`、`ui-log.txt`。`environment.json` 记录 OS/架构、路径、环境变量覆盖、Runtime 指纹、bundle、进程、端口、sidecar 与账号摘要；`runtime-files.json` 记录 Runtime 全量文件的相对路径、大小、修改时间与 SHA-256，超过哈希预算时明确 `hash_complete=false`；`bundle.json` 记录 `data/bin` 下 exe/dll 的哈希；`processes.json` / `ports.json` 记录 tasklist 与 netstat 快照。`events.jsonl` / `bridge.jsonl` 优先取会话的 `observation/` 目录，不存在时回退到会话根目录；agent 日志按文件身份去重，时间窗为失败时间前 60 分钟到后 15 分钟。
 
 **缺失容忍**：单个源文件或日志缺失、读取失败、超限时不会中断导出，原因写入 `manifest.json` 的 `missing_files` 与 `missing.txt`；其余文件照常打包。
 
@@ -278,7 +278,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File native\build-release.ps1
 
 完整参数说明见 [MCP 工具说明](docs/MCP工具说明.md)。源码有两条路：`decrypt_wxapkg` 离线还原本机已有的 `wxapkg`；或经 `cdp_events` 取 `scriptId` 后用 `cdp_scripts` 分页读取运行时明文。`Page.getFrameTree` 因当前引擎已确认的崩溃问题明确禁用。
 
-**任意小程序包导出**：`export_mini_program` 通过本地授权会话从应用宝远程下载完整 `wxapkg`（按 `appid` 或 `username`，可选正式/体验/开发/预览版，可连带解包还原工程）。任务是**异步**的：提交立即返回 `task_id`，用 `export_status` 轮询进度与结果；进度为真实数据（来自 sidecar 事件流的分包/文件计数，而非估算）。该能力依赖 `wxapkg-dump` sidecar（见 [REFERENCES.md](docs/REFERENCES.md)），并与"能否独立启动"无关——未在应用宝上架或启动失败的小程序，只要远端有包仍可导出。
+**任意小程序包导出**：`export_mini_program` 通过本地授权会话从应用宝远程下载完整 `wxapkg`（按 `appid` 或 `username`，可选正式/体验/开发/预览版，可连带解包还原工程）。任务是**异步**的：提交立即返回 `task_id`，用 `export_status` 轮询进度与结果；进度为真实数据（来自 sidecar 事件流的分包/文件计数，而非估算）。该能力依赖 `wx-dump` sidecar（见 [REFERENCES.md](docs/REFERENCES.md)），并与"能否独立启动"无关——未在应用宝上架或启动失败的小程序，只要远端有包仍可导出。
 
 ---
 
@@ -288,7 +288,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File native\build-release.ps1
 - `f27` 启动信封由应用宝服务端签发，本项目不含也无法生成服务端密钥；直启流程仍需应用宝服务端签发。
 - WMPF Runtime 版本与文件 SHA 精确绑定，其他版本不能替代；请从专用运行库仓库获取匹配版本。
 - 部分小程序的 worker、插件与媒体能力以实际兼容情况为准；还原产物是运行时结果，不等同官方工程。
-- 当前仅支持 Windows x64，依赖 WebView2、WMPF Runtime 与 `wxapkg-dump` sidecar。
+- 当前仅支持 Windows x64，依赖 WebView2、WMPF Runtime 与 `wx-dump` sidecar。
 
 ---
 
@@ -320,7 +320,7 @@ WMPFWorkbench-go/
 
 ## 第三方组件与许可
 
-本项目依赖 Wails v2（MIT）、gorilla/websocket（BSD-3）、MCP Go SDK（MIT）、modernc.org/sqlite（BSD-3）、**Frida（LGPL-2.1+，静态链接进观测 worker）**、KillWxapkg（MIT）、[wxapkg-dump](https://github.com/RYF5584/wxapkg-dump)（MIT，授权登录与在线包导出的 sidecar）等。完整清单见 [REFERENCES.md](docs/REFERENCES.md)，许可义务见 [THIRD_PARTY_NOTICES.md](docs/THIRD_PARTY_NOTICES.md)，Frida 的 LGPL 对应源码与可重链接指引见 [FRIDA_RELINK.md](docs/FRIDA_RELINK.md)。分发二进制前请自行核对相应许可义务。
+本项目依赖 Wails v2（MIT）、gorilla/websocket（BSD-3）、MCP Go SDK（MIT）、modernc.org/sqlite（BSD-3）、**Frida（LGPL-2.1+，静态链接进观测 worker）**、KillWxapkg（MIT）、[wx-dump](https://github.com/yiyihuohuo/wx-dump)（授权登录与在线包导出的 sidecar；原始版本仓库已无法访问）等。完整清单见 [REFERENCES.md](docs/REFERENCES.md)，许可义务见 [THIRD_PARTY_NOTICES.md](docs/THIRD_PARTY_NOTICES.md)，Frida 的 LGPL 对应源码与可重链接指引见 [FRIDA_RELINK.md](docs/FRIDA_RELINK.md)。分发二进制前请自行核对相应许可义务。
 
 ## 隐私
 
