@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -25,6 +26,18 @@ import (
 	"wmpfworkbench/internal/launch"
 	"wmpfworkbench/internal/process"
 )
+
+func portFromAddress(addr string) int {
+	_, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return 0
+	}
+	value, err := strconv.Atoi(port)
+	if err != nil {
+		return 0
+	}
+	return value
+}
 
 type MintFunc func(context.Context, string, string, string) (map[string]any, error)
 type MintLoginBufferFunc func(context.Context, string, bool) error
@@ -65,6 +78,10 @@ type session struct {
 	created                                        time.Time
 	hide, login, launched, debug, started, cleanup bool
 	websocket, target                              string
+	targetAddr, cdpAddr                            string
+	targetPort, cdpPort                            int
+	profileSlot                                    int
+	profileDir                                     string
 	ctx                                            context.Context
 	probing                                        bool
 	cancel                                         context.CancelFunc
@@ -79,6 +96,7 @@ type session struct {
 	readyErr                                       error
 	readyFailReason                                string
 	appStartSeen, setupSeen, loginOK, cdpOK        bool
+	observedAppid                                  string
 	hostConnected                                  bool
 	lastLoginCode                                  int
 	preloadSlot                                    string
@@ -200,7 +218,7 @@ func (m *Manager) public(s *session) map[string]any {
 	if active == "" {
 		active = s.appid
 	}
-	return map[string]any{"session_id": s.id, "appid": s.appid, "active_appid": active, "jumped": active != "" && active != s.appid, "preload_slot": s.preloadSlot, "host_connected": s.hostConnected, "login_ok": s.loginOK, "app_start_seen": s.appStartSeen, "setup_seen": s.setupSeen, "cdp_ok": s.cdpOK, "ready_failure": s.readyFailReason, "state": state, "created_at": float64(s.created.UnixMilli()) / 1000, "seconds": s.seconds, "time_limit_enabled": s.seconds > 0, "hide_window": s.hide, "error": s.message, "login_confirmed": s.login, "launch_confirmed": s.launched, "debug_connected": s.debug && s.state == "running", "worker_started": s.started, "cleanup_verified": s.cleanup, "cleanup_state": cleanupState, "cdp_websocket": ws}
+	return map[string]any{"session_id": s.id, "appid": s.appid, "active_appid": active, "jumped": active != "" && active != s.appid, "preload_slot": s.preloadSlot, "host_connected": s.hostConnected, "login_ok": s.loginOK, "app_start_seen": s.appStartSeen, "setup_seen": s.setupSeen, "cdp_ok": s.cdpOK, "ready_failure": s.readyFailReason, "state": state, "created_at": float64(s.created.UnixMilli()) / 1000, "seconds": s.seconds, "time_limit_enabled": s.seconds > 0, "hide_window": s.hide, "error": s.message, "login_confirmed": s.login, "launch_confirmed": s.launched, "debug_connected": s.debug && s.state == "running", "worker_started": s.started, "cleanup_verified": s.cleanup, "cleanup_state": cleanupState, "cdp_websocket": ws, "target_port": s.targetPort, "cdp_port": s.cdpPort, "profile_slot": s.profileSlot}
 }
 func (m *Manager) Sessions() []map[string]any {
 	m.mu.Lock()
@@ -268,31 +286,22 @@ func (m *Manager) Launch(ctx context.Context, id, entry string, seconds int, hid
 	if m.closing {
 		return nil, errors.New("程序正在关闭")
 	}
-	for _, s := range m.rows {
-		if !terminal(s) {
-			return nil, errors.New("当前调试桥仅支持一个会话，请先关闭已有会话")
-		}
-	}
-	// The OS lock also serializes independent stdio/HTTP service instances.
 	if err = os.MkdirAll(m.Paths.Data, 0700); err != nil {
 		return nil, err
 	}
-	lockCtx, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
-	release, err := config.AcquireLock(lockCtx, filepath.Join(m.Paths.Data, "native-runtime.lock"))
-	cancel()
+	slot, profileDir, release, err := m.allocateSlotLocked(ctx)
 	if err != nil {
-		return nil, errors.New("其他服务实例已有活动会话")
+		return nil, err
 	}
-	// Do not kill WeChatAppEx processes here: the GUI owns the preload pool and
-	// typed utility children. Port checks plus the single-session lock already
-	// reject stale bridges; killing runtime children causes host.ReBind loops.
-	for _, addr := range []string{m.TargetAddress, m.CDPAddress} {
-		probe, e := net.Listen("tcp", addr)
-		if e != nil {
-			release()
-			return nil, errors.New("调试端口已占用")
-		}
-		probe.Close()
+	targetAddr, targetPort, err := m.allocateBridgeAddressLocked(m.TargetAddress, true)
+	if err != nil {
+		release()
+		return nil, err
+	}
+	cdpAddr, cdpPort, err := m.allocateBridgeAddressLocked(m.CDPAddress, false)
+	if err != nil {
+		release()
+		return nil, err
 	}
 	var key [8]byte
 	if _, err = rand.Read(key[:]); err != nil {
@@ -306,7 +315,7 @@ func (m *Manager) Launch(ctx context.Context, id, entry string, seconds int, hid
 		return nil, err
 	}
 	runCtx, stop := context.WithCancel(context.Background())
-	s := &session{id: ident, appid: id, entry: entry, seconds: seconds, hide: hidden, created: time.Now(), dir: dir, state: "starting", ctx: runCtx, cancel: stop, done: make(chan struct{}), cleanupDone: make(chan struct{}), ready: make(chan struct{}), readyFailed: make(chan struct{}), readyChanged: make(chan struct{}, 1)}
+	s := &session{id: ident, appid: id, entry: entry, seconds: seconds, hide: hidden, created: time.Now(), dir: dir, state: "starting", targetAddr: targetAddr, cdpAddr: cdpAddr, targetPort: targetPort, cdpPort: cdpPort, profileSlot: slot, profileDir: profileDir, ctx: runCtx, cancel: stop, done: make(chan struct{}), cleanupDone: make(chan struct{}), ready: make(chan struct{}), readyFailed: make(chan struct{}), readyChanged: make(chan struct{}, 1)}
 	m.rows[ident] = s
 	// Bound in-memory terminal history; session artifacts remain available locally.
 	old := []*session{}
@@ -316,12 +325,86 @@ func (m *Manager) Launch(ctx context.Context, id, entry string, seconds int, hid
 		}
 	}
 	sort.Slice(old, func(i, j int) bool { return old[i].created.Before(old[j].created) })
-	for len(old) > 5 {
+	for len(old) > 10 {
 		delete(m.rows, old[0].id)
 		old = old[1:]
 	}
 	go func() { defer release(); m.run(runCtx, s) }()
 	return m.public(s), nil
+}
+
+const maxConcurrentSessions = 16
+
+func (m *Manager) allocateSlotLocked(ctx context.Context) (int, string, func(), error) {
+	used := map[int]bool{}
+	for _, r := range m.rows {
+		if !terminal(r) {
+			used[r.profileSlot] = true
+		}
+	}
+	for slot := 0; slot < maxConcurrentSessions; slot++ {
+		if used[slot] {
+			continue
+		}
+		lockName := "native-runtime.lock"
+		profileDir := m.Paths.Profile
+		if slot > 0 {
+			lockName = fmt.Sprintf("native-runtime-slot-%d.lock", slot)
+			profileDir = filepath.Join(m.Paths.Data, fmt.Sprintf("runtime-profile-slot-%d", slot))
+		}
+		lockCtx, cancel := context.WithTimeout(ctx, 60*time.Millisecond)
+		release, err := config.AcquireLock(lockCtx, filepath.Join(m.Paths.Data, lockName))
+		cancel()
+		if err != nil {
+			continue
+		}
+		return slot, profileDir, release, nil
+	}
+	return 0, "", nil, fmt.Errorf("并发调试会话数已达上限（%d 个），请先关闭部分会话", maxConcurrentSessions)
+}
+
+func (m *Manager) allocateBridgeAddressLocked(baseAddr string, isTarget bool) (string, int, error) {
+	host, portStr, err := net.SplitHostPort(baseAddr)
+	if err != nil {
+		return "", 0, fmt.Errorf("无效的调试端口配置：%s", baseAddr)
+	}
+	basePort, err := strconv.Atoi(portStr)
+	if err != nil || basePort < 0 || basePort > 65535 {
+		return "", 0, fmt.Errorf("无效的调试端口配置：%s", baseAddr)
+	}
+	if basePort == 0 {
+		return baseAddr, 0, nil
+	}
+	reserved := map[int]bool{}
+	for _, r := range m.rows {
+		if terminal(r) {
+			continue
+		}
+		if isTarget && r.targetPort > 0 {
+			reserved[r.targetPort] = true
+		}
+		if !isTarget && r.cdpPort > 0 {
+			reserved[r.cdpPort] = true
+		}
+	}
+	for offset := 0; offset < 64; offset++ {
+		candidate := basePort + offset
+		if candidate > 65535 || reserved[candidate] {
+			continue
+		}
+		addr := net.JoinHostPort(host, strconv.Itoa(candidate))
+		probe, e := net.Listen("tcp", addr)
+		if e != nil {
+			continue
+		}
+		probe.Close()
+		return addr, candidate, nil
+	}
+	message := fmt.Sprintf("调试端口已占用：%s（连续 64 个端口均不可用）", baseAddr)
+	if owner := listenerOwner(basePort); owner != "" {
+		message += "（" + owner + "）"
+	}
+	return "", 0, errors.New(message)
 }
 func (m *Manager) signalCleanup(s *session) {
 	if s.cleanupDone == nil {
@@ -336,6 +419,7 @@ type ReadyFailure struct {
 	Reason           string
 	Detail           string
 	PreloadSlot      string
+	ObservedAppid    string
 	Phase            string
 	ResetCount       int
 	RecentResetCount int
@@ -503,6 +587,9 @@ func (e *ReadyFailure) Error() string {
 		if e.PreloadSlot != "" {
 			parts = append(parts, "preload="+e.PreloadSlot)
 		}
+		if e.ObservedAppid != "" {
+			parts = append(parts, "observed_appid="+e.ObservedAppid)
+		}
 		parts = append(parts, "请查看会话 observation/events.jsonl；"+resetAdvice(e.Phase))
 		return strings.Join(parts, "；")
 	}
@@ -512,6 +599,9 @@ func (e *ReadyFailure) Error() string {
 	}
 	if e.PreloadSlot != "" {
 		parts = append(parts, "preload="+e.PreloadSlot)
+	}
+	if e.ObservedAppid != "" {
+		parts = append(parts, "observed_appid="+e.ObservedAppid)
 	}
 	return strings.Join(parts, ": ")
 }
@@ -585,7 +675,8 @@ func (m *Manager) failReady(s *session, reason string, detail ...string) {
 	s.readyFailReason = reason
 	s.readyErr = &ReadyFailure{
 		Reason: reason, Detail: text, PreloadSlot: s.preloadSlot,
-		Phase: failurePhase(s), ResetCount: s.resetCount,
+		ObservedAppid: s.observedAppid,
+		Phase:         failurePhase(s), ResetCount: s.resetCount,
 		RecentResetCount: s.recentResetCount,
 		LoginOK:          s.loginOK, HostConnected: s.hostConnected,
 		AppStartSeen: s.appStartSeen, SetupSeen: s.setupSeen || s.cdpOK,
@@ -611,19 +702,23 @@ func (m *Manager) noteStartEvent(s *session, appid string) {
 	if s == nil || appid == "" {
 		return
 	}
+	s.observedAppid = appid
 	if strings.HasPrefix(appid, "preload-") {
 		if s.preloadSlot != appid {
 			s.preloadSlot = appid
 			m.notifyReadyLocked(s)
 		}
-		if appid == "preload-7" && !s.appStartSeen {
-			m.failReady(s, "bad_preload", "启动落入 preload-7")
-		}
 		return
 	}
 	if appid == s.appid && !s.appStartSeen {
 		s.appStartSeen = true
+		s.observedAppid = ""
 		m.signalReady(s)
+		m.notifyReadyLocked(s)
+		return
+	}
+	if !validAppid(appid) {
+		s.observedAppid = appid
 		m.notifyReadyLocked(s)
 	}
 }
@@ -759,18 +854,29 @@ func (m *Manager) WaitReady(ctx context.Context, id string) (any, error) {
 		}
 		ready, failed, changed = s.ready, s.readyFailed, s.readyChanged
 		slot := s.preloadSlot
+		observed := s.observedAppid
+		appStarted := s.appStartSeen
 		m.mu.Unlock()
 		select {
 		case <-ready:
 		case <-failed:
 		case <-changed:
 		case <-ctx.Done():
+			reason := "watchdog"
+			detail := ctx.Err().Error()
+			if !appStarted && slot != "" {
+				reason = "preload_only"
+				detail = fmt.Sprintf("runtime 仅报告预加载槽位 %s，目标 %s 从未上报：%v", slot, s.appid, ctx.Err())
+			} else if !appStarted && observed != "" {
+				reason = "appid_other"
+				detail = fmt.Sprintf("runtime 报告了非目标 appid %s，目标 %s 从未上报：%v", observed, s.appid, ctx.Err())
+			}
 			m.mu.Lock()
-			m.failReady(s, "watchdog", ctx.Err().Error())
+			m.failReady(s, reason, detail)
 			err := s.readyErr
 			m.mu.Unlock()
 			if err == nil {
-				err = &ReadyFailure{Reason: "watchdog", Detail: ctx.Err().Error(), PreloadSlot: slot}
+				err = &ReadyFailure{Reason: reason, Detail: detail, PreloadSlot: slot, ObservedAppid: observed}
 			}
 			return nil, err
 		}
@@ -885,8 +991,9 @@ func (m *Manager) event(s *session, event string, payload map[string]any) {
 	case "script":
 		// Frida payloads arrive wrapped as {"event":"script","payload":{"event":...}};
 		// the runtime's login verdict lives in the inner event, not the top level.
-		// ilink.ThirdAppLogin (logged_in=0) is the normal pre-login state and must
-		// not set an error; only .result with a non-zero code is a failure.
+		// ilink.ThirdAppLogin with logged_in=0 is the normal pre-login state and
+		// must not set an error. A .result with any non-zero code is a failure;
+		// -10 is reported as login_required instead of being swallowed.
 		if inner, ok := payload["event"].(string); ok {
 			switch inner {
 			case "ilink.ThirdAppLogin.result":
@@ -897,10 +1004,15 @@ func (m *Manager) event(s *session, event string, payload map[string]any) {
 						s.login = true
 						s.message = ""
 						m.notifyReadyLocked(s)
-					} else if code != -10 {
+					} else {
 						s.attemptErrorCode = int(code)
-						s.message = fmt.Sprintf("账号登录失败（error_code=%v）", int(code))
-						m.failReady(s, "login_failed", s.message)
+						if int(code) == -10 {
+							s.message = "登录票据无效或需要重新扫码（error_code=-10）；请重新扫码或检查账号授权"
+							m.failReady(s, "login_required", s.message)
+						} else {
+							s.message = fmt.Sprintf("账号登录失败（error_code=%v）", int(code))
+							m.failReady(s, "login_failed", s.message)
+						}
 					}
 				}
 			case "host.EnsureConnected.timeout":
@@ -1009,7 +1121,15 @@ func (m *Manager) startBridge(ctx context.Context, s *session) (*bridge.Server, 
 	if err != nil {
 		return nil, nil, err
 	}
-	b, err := bridge.Start(ctx, m.TargetAddress, m.CDPAddress, func(e string, p map[string]any) {
+	targetAddr := s.targetAddr
+	if targetAddr == "" {
+		targetAddr = m.TargetAddress
+	}
+	cdpAddr := s.cdpAddr
+	if cdpAddr == "" {
+		cdpAddr = m.CDPAddress
+	}
+	b, err := bridge.Start(ctx, targetAddr, cdpAddr, func(e string, p map[string]any) {
 		blog.Log(e, p)
 		m.event(s, e, p)
 	})
@@ -1020,6 +1140,8 @@ func (m *Manager) startBridge(ctx context.Context, s *session) (*bridge.Server, 
 	m.mu.Lock()
 	s.websocket = "ws://" + b.CDPAddress()
 	s.target = "ws://" + b.TargetAddress()
+	s.targetPort = portFromAddress(b.TargetAddress())
+	s.cdpPort = portFromAddress(b.CDPAddress())
 	m.mu.Unlock()
 	return b, blog, nil
 }
@@ -1185,7 +1307,14 @@ func (m *Manager) attempt(ctx context.Context, s *session, number int, freshTick
 	}
 	defer blog.Close()
 	defer b.Close()
-	cfg := map[string]any{"appid": s.appid, "session_id": s.id, "host": m.Host, "runtime": m.Paths.Runtime, "data_root": m.Paths.Profile, "input_dir": paths.inputs, "out": filepath.Join(s.dir, "observation"), "stop_file": filepath.Join(s.dir, "stop"), "gate_file": paths.gate, "close_appid_file": filepath.Join(os.TempDir(), "wmpf-close-bridge-"+s.id+".txt"), "seconds": s.seconds, "hide_window": s.hide, "fixture": m.fixture}
+	profileDir := s.profileDir
+	if profileDir == "" {
+		profileDir = m.Paths.Profile
+	}
+	if err := os.MkdirAll(profileDir, 0700); err != nil {
+		return false, err
+	}
+	cfg := map[string]any{"appid": s.appid, "session_id": s.id, "host": m.Host, "runtime": m.Paths.Runtime, "data_root": profileDir, "input_dir": paths.inputs, "out": filepath.Join(s.dir, "observation"), "stop_file": filepath.Join(s.dir, "stop"), "gate_file": paths.gate, "close_appid_file": filepath.Join(os.TempDir(), "wmpf-close-bridge-"+s.id+".txt"), "seconds": s.seconds, "target_port": s.targetPort, "hide_window": s.hide, "fixture": m.fixture}
 	cfgPath := paths.workerConfig
 	if runErr = app.WriteJSON(cfgPath, cfg); runErr != nil {
 		return false, runErr
@@ -1284,6 +1413,19 @@ func (m *Manager) attempt(ctx context.Context, s *session, number int, freshTick
 // and the manager mints a fresh buffer only for that explicit state.
 func ticketRejected(code int) bool {
 	return false
+}
+
+// SetWindowHidden updates the recorded effective visibility state of a session
+// after runtime-level show/hide toggling or post-two-hop target reveal.
+func (m *Manager) SetWindowHidden(id string, hidden bool) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	s := m.rows[id]
+	if s == nil {
+		return false
+	}
+	s.hide = hidden
+	return true
 }
 
 // CloseSession's ok=true means the close flow finished. It is NOT a claim that
@@ -1393,6 +1535,7 @@ func (m *Manager) recordFailure(s *session, runErr error) {
 		"host_rebind_seen":   s.hostRebindSeen,
 		"login_confirmed":    s.login, "launch_confirmed": s.launched,
 		"debug_connected": s.debug, "worker_started": s.started,
+		"preload_slot": s.preloadSlot, "observed_appid": s.observedAppid,
 		"cleanup_state": s.cleanupState, "failed_at": time.Now().Format(time.RFC3339),
 	}
 	data, err := json.MarshalIndent(row, "", "  ")

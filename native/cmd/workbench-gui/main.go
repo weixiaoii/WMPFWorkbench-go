@@ -43,7 +43,7 @@ var assets embed.FS
 //go:embed assets/app_icon.jpg
 var iconData []byte
 
-const appVersion = "1.0.5"
+const appVersion = "1.0.6"
 
 // Repeated log lines are suppressed for this window after their timestamp is
 // removed; the 5s UI poller otherwise turns one failure into hundreds of rows.
@@ -72,6 +72,9 @@ type Backend struct {
 
 func (b *Backend) Startup(ctx context.Context) {
 	b.ctx = ctx
+	if b.svc.Paths.DataFallback {
+		b.logf("%s", b.svc.Paths.DataWarning)
+	}
 	if b.bundleError != "" {
 		b.logf("释放内置组件失败：%s", b.bundleError)
 	}
@@ -263,13 +266,16 @@ func toolGroup(name string) string {
 
 func (b *Backend) Bootstrap() map[string]any {
 	return map[string]any{
-		"root":         b.svc.Paths.Root,
-		"version":      appVersion,
-		"sessions":     b.svc.Sessions(),
-		"tools":        b.Tools(),
-		"config":       b.Config(),
-		"logs":         b.Logs(),
-		"bundle_error": b.bundleError,
+		"root":          b.svc.Paths.Root,
+		"version":       appVersion,
+		"sessions":      b.svc.Sessions(),
+		"tools":         b.Tools(),
+		"config":        b.Config(),
+		"logs":          b.Logs(),
+		"bundle_error":  b.bundleError,
+		"data_dir":      b.svc.Paths.Data,
+		"data_fallback": b.svc.Paths.DataFallback,
+		"data_warning":  b.svc.Paths.DataWarning,
 	}
 }
 
@@ -698,6 +704,31 @@ func (b *Backend) Close(session string) (any, error) {
 		b.logf("已关闭会话 %s", session)
 	}
 	return result, err
+}
+
+func (b *Backend) SetSessionWindowHidden(session string, hidden bool) (map[string]any, error) {
+	if err := b.svc.SetSessionWindowHidden(session, hidden); err != nil {
+		b.logErr("切换窗口显示", err, "session="+session)
+		return nil, err
+	}
+	if hidden {
+		b.logf("已隐藏会话 %s 小程序窗口", session)
+	} else {
+		b.logf("已恢复显示会话 %s 小程序窗口", session)
+	}
+	return map[string]any{"ok": true, "session_id": session, "hide_window": hidden}, nil
+}
+
+func (b *Backend) SelectSession(session string) (map[string]any, error) {
+	res, err := b.svc.SelectSession(b.ctx, session)
+	if err != nil {
+		b.logErr("切换活动调试桥", err, "session="+session)
+		return nil, err
+	}
+	if ok, _ := res["ok"].(bool); ok {
+		b.logf("已切换当前调试目标至会话 %s（%v）", session, res["cdp_websocket"])
+	}
+	return res, nil
 }
 
 func (b *Backend) Sessions() []map[string]any { return b.svc.Sessions() }

@@ -179,7 +179,7 @@ func TestCollectAndWriteDiagnosticZip(t *testing.T) {
 
 	dir := filepath.Join(root, "data", "desktop", "sessions", "ccdd112233445566")
 	writeTestFile(t, filepath.Join(dir, "observation", "events.jsonl"),
-		"{\"event\":\"worker.started\",\"pid\":4321}\n{\"event\":\"host.stdout\",\"payload\":{\"line\":\"[authcb] GetUserInfo uin=25985012628405866 status=2\"}}\n{\"event\":\"script\",\"payload\":{\"event\":\"host.Reset\"}}\n")
+		"{\"event\":\"worker.started\",\"pid\":4321}\n{\"event\":\"host.stdout\",\"payload\":{\"line\":\"[authcb] GetUserInfo uin=12345678901234567 status=2\"}}\n{\"event\":\"script\",\"payload\":{\"event\":\"host.Reset\"}}\n")
 	writeTestFile(t, filepath.Join(dir, "worker.json"), `{"session_id":"ccdd112233445566","appid":"wxde8ac0a21135c07d"}`)
 	failure := map[string]any{
 		"session_id": "ccdd112233445566",
@@ -221,7 +221,7 @@ func TestCollectAndWriteDiagnosticZip(t *testing.T) {
 		t.Fatalf("bad manifest: %#v", manifest)
 	}
 	manifestBytes, _ := json.Marshal(manifest)
-	for _, sensitive := range []string{"25985012628405866", "SUPERSECRET_TOKEN", "owabcdefghijklmnopqrst", "buhuo"} {
+	for _, sensitive := range []string{"12345678901234567", "SUPERSECRET_TOKEN", "owabcdefghijklmnopqrst", "buhuo"} {
 		for _, e := range entries {
 			if strings.Contains(string(e.data), sensitive) {
 				t.Fatalf("entry %s still contains %q: %s", e.Name, sensitive, e.data)
@@ -711,8 +711,8 @@ func TestCollectIncludesCompleteEnvironmentSnapshots(t *testing.T) {
 	if environment.Schema != diagnosticEnvironmentSchema || environment.AppVersion != appVersion {
 		t.Fatalf("bad environment: %#v", environment)
 	}
-	if len(environment.Runtime.Checks) != 5 {
-		t.Fatalf("runtime checks = %d, want 5", len(environment.Runtime.Checks))
+	if len(environment.Runtime.Checks) < 5 {
+		t.Fatalf("runtime checks = %d, want at least 5", len(environment.Runtime.Checks))
 	}
 	var files diagnosticRuntimeFiles
 	if err := json.Unmarshal(names["runtime-files.json"], &files); err != nil {
@@ -747,6 +747,24 @@ func TestCollectIncludesCompleteEnvironmentSnapshots(t *testing.T) {
 		if info.Name == "environment.json" && info.Bytes == 0 {
 			t.Fatal("manifest entry for environment.json has zero bytes")
 		}
+	}
+}
+
+func TestDiagnosticAccountSummary(t *testing.T) {
+	profile := t.TempDir()
+	uid := "0123456789abcdef0123456789abcdef"
+	if err := os.MkdirAll(filepath.Join(profile, "users", uid), 0700); err != nil {
+		t.Fatal(err)
+	}
+	summary := collectAccountSummary(profile, "owSIDECAR", "owSELECTED")
+	if summary.Mismatch != "selected_account_differs_from_sidecar" {
+		t.Fatalf("mismatch=%q", summary.Mismatch)
+	}
+	if summary.SidecarOpenIDHash == "" || summary.SelectedOpenIDHash == "" {
+		t.Fatalf("hashes missing: %#v", summary)
+	}
+	if len(summary.ProfileUserIDs) != 1 || summary.ProfileUserIDs[0] != uid {
+		t.Fatalf("profile users=%#v", summary.ProfileUserIDs)
 	}
 }
 

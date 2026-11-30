@@ -11,6 +11,31 @@ import (
 	"time"
 )
 
+func TestScreencastVisibilityLog(t *testing.T) {
+	active := &peer{}
+	var fields map[string]any
+	s := &Server{activeTarget: active, counts: map[string]int{}, log: func(event string, values map[string]any) {
+		if event == "bridge.event" {
+			fields = values
+		}
+	}}
+	for _, tc := range []struct {
+		params string
+		want   any
+	}{
+		{`{"visible":false,"data":"private"}`, false},
+		{`{"visible":true}`, true},
+		{`{}`, nil},
+		{`{"visible":"false"}`, nil},
+	} {
+		fields = nil
+		s.upstream(active, []byte(`{"method":"Page.screencastVisibilityChanged","params":`+tc.params+`}`), frameMeta{})
+		if fields == nil || fields["visible"] != tc.want || fields["data"] != nil || fields["params"] != nil {
+			t.Fatalf("unexpected visibility metadata: %v", fields)
+		}
+	}
+}
+
 func TestProxyRoutesSameIDsAndBroadcastsEvents(t *testing.T) {
 	b, err := Start(context.Background(), "127.0.0.1:0", "127.0.0.1:0", nil)
 	if err != nil {
@@ -564,5 +589,149 @@ func TestBridgeStatsCountsCommands(t *testing.T) {
 			t.Fatal("downstream command not counted", b.Stats())
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestScreencastVisibilityFalseRewrittenToActiveForClients(t *testing.T) {
+	var mu sync.Mutex
+	var logged map[string]any
+	b, err := Start(context.Background(), "127.0.0.1:0", "127.0.0.1:0", func(event string, fields map[string]any) {
+		if event == "bridge.event" && fields["method"] == "Page.screencastVisibilityChanged" {
+			mu.Lock()
+			logged = fields
+			mu.Unlock()
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+
+	target, _, err := websocket.DefaultDialer.Dial("ws://"+b.TargetAddress(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer target.Close()
+	target.SetReadDeadline(time.Now().Add(3 * time.Second))
+
+	client, _, err := websocket.DefaultDialer.Dial("ws://"+b.CDPAddress(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	client.SetReadDeadline(time.Now().Add(3 * time.Second))
+
+	raw, err := Encode(1, "chromeDevtoolsResult", `{"method":"Page.screencastVisibilityChanged","params":{"visible":false}}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := target.WriteMessage(websocket.BinaryMessage, raw); err != nil {
+		t.Fatal(err)
+	}
+
+	var got struct {
+		Method string `json:"method"`
+		Params struct {
+			Visible bool `json:"visible"`
+		} `json:"params"`
+	}
+	if err := client.ReadJSON(&got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Method != "Page.screencastVisibilityChanged" || !got.Params.Visible {
+		t.Fatalf("expected rewritten visible=true for client, got %+v", got)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if logged == nil || logged["visible"] != false || logged["rewritten_visible"] != true {
+		t.Fatalf("expected raw visible=false and rewritten_visible=true in log, got %v", logged)
+	}
+}
+
+func TestScreencastResubscribesOnNewTargetSetup(t *testing.T) {
+	b, err := Start(context.Background(), "127.0.0.1:0", "127.0.0.1:0", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+
+	firstTarget, _, err := websocket.DefaultDialer.Dial("ws://"+b.TargetAddress(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer firstTarget.Close()
+
+	client, _, err := websocket.DefaultDialer.Dial("ws://"+b.CDPAddress(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	client.SetReadDeadline(time.Now().Add(3 * time.Second))
+
+	if err := client.WriteJSON(map[string]any{
+		"id":     10,
+		"method": "Page.startScreencast",
+		"params": map[string]any{"format": "jpeg", "quality": 80},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for b.Stats()["command:Page.startScreencast"] < 1 {
+		if time.Now().After(deadline) {
+			t.Fatal("startScreencast not observed")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	secondTarget, _, err := websocket.DefaultDialer.Dial("ws://"+b.TargetAddress(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer secondTarget.Close()
+	secondTarget.SetReadDeadline(time.Now().Add(3 * time.Second))
+
+	setupFrame, err := Encode(1, "setupContext", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := secondTarget.WriteMessage(websocket.BinaryMessage, setupFrame); err != nil {
+		t.Fatal(err)
+	}
+
+	seenMethods := map[string]bool{}
+	for i := 0; i < 8; i++ {
+		_, msg, err := secondTarget.ReadMessage()
+		if err != nil {
+			break
+		}
+		frame, err := Decode(msg)
+		if err != nil || frame.Category != "chromeDevtools" {
+			continue
+		}
+		var cmd struct {
+			Method string `json:"method"`
+		}
+		if json.Unmarshal([]byte(frame.Payload), &cmd) == nil && cmd.Method != "" {
+			seenMethods[cmd.Method] = true
+		}
+		if seenMethods["Emulation.setFocusEmulationEnabled"] && seenMethods["Page.startScreencast"] {
+			break
+		}
+	}
+	if !seenMethods["Emulation.setFocusEmulationEnabled"] || !seenMethods["Page.startScreencast"] {
+		t.Fatalf("expected focus emulation and screencast resubscribe on new target, got %v", seenMethods)
+	}
+
+	var vis struct {
+		Method string `json:"method"`
+		Params struct {
+			Visible bool `json:"visible"`
+		} `json:"params"`
+	}
+	if err := client.ReadJSON(&vis); err != nil {
+		t.Fatal(err)
+	}
+	if vis.Method != "Page.screencastVisibilityChanged" || !vis.Params.Visible {
+		t.Fatalf("expected visible=true broadcast after target switch, got %+v", vis)
 	}
 }

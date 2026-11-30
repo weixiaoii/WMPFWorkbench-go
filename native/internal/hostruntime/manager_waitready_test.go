@@ -96,10 +96,15 @@ func TestWaitReadyUsesCDPFallback(t *testing.T) {
 func TestWaitReadyFailsOnPreload7(t *testing.T) {
 	m, s := waitReadySession("wx1644df8e4fe6f725")
 	m.event(s, "script", map[string]any{"event": "devtools.Start", "appid": "preload-7"})
-	_, err := m.WaitReady(context.Background(), s.id)
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancel()
+	_, err := m.WaitReady(ctx, s.id)
 	var failure *ReadyFailure
-	if !errors.As(err, &failure) || failure.Reason != "bad_preload" {
-		t.Fatalf("expected bad_preload failure, got %v", err)
+	if !errors.As(err, &failure) || failure.Reason != "preload_only" {
+		t.Fatalf("expected preload_only failure, got %v", err)
+	}
+	if failure.PreloadSlot != "preload-7" {
+		t.Fatalf("preload slot lost: %#v", failure)
 	}
 }
 
@@ -227,6 +232,36 @@ func TestRepeatedResetAdviceMatchesPhase(t *testing.T) {
 	}
 }
 
+func TestWaitReadyReportsPreloadOnly(t *testing.T) {
+	m, s := waitReadySession("wx1644df8e4fe6f725")
+	m.event(s, "script", map[string]any{"event": "devtools.Start", "appid": "preload-5"})
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancel()
+	_, err := m.WaitReady(ctx, s.id)
+	var failure *ReadyFailure
+	if !errors.As(err, &failure) || failure.Reason != "preload_only" {
+		t.Fatalf("expected preload_only failure, got %v", err)
+	}
+	if failure.PreloadSlot != "preload-5" {
+		t.Fatalf("preload slot lost: %#v", failure)
+	}
+}
+
+func TestWaitReadyReportsOtherAppid(t *testing.T) {
+	m, s := waitReadySession("wx1644df8e4fe6f725")
+	m.event(s, "script", map[string]any{"event": "devtools.Start", "appid": "other"})
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancel()
+	_, err := m.WaitReady(ctx, s.id)
+	var failure *ReadyFailure
+	if !errors.As(err, &failure) || failure.Reason != "appid_other" {
+		t.Fatalf("expected appid_other failure, got %v", err)
+	}
+	if failure.ObservedAppid != "other" {
+		t.Fatalf("observed appid lost: %#v", failure)
+	}
+}
+
 func TestWaitReadyFailsOnHostTimeout(t *testing.T) {
 	m, s := waitReadySession("wx1644df8e4fe6f725")
 	m.event(s, "script", map[string]any{"event": "host.EnsureConnected.timeout"})
@@ -244,5 +279,18 @@ func TestWaitReadyFailsOnLoginFailure(t *testing.T) {
 	var failure *ReadyFailure
 	if !errors.As(err, &failure) || failure.Reason != "login_failed" {
 		t.Fatalf("expected login_failed failure, got %v", err)
+	}
+}
+
+func TestWaitReadyReportsMinusTenAsLoginRequired(t *testing.T) {
+	m, s := waitReadySession("wx1644df8e4fe6f725")
+	m.event(s, "script", map[string]any{"event": "ilink.ThirdAppLogin.result", "error_code": float64(-10)})
+	_, err := m.WaitReady(context.Background(), s.id)
+	var failure *ReadyFailure
+	if !errors.As(err, &failure) || failure.Reason != "login_required" {
+		t.Fatalf("expected login_required failure, got %v", err)
+	}
+	if !strings.Contains(failure.Error(), "-10") {
+		t.Fatalf("failure must keep the original code: %v", failure)
 	}
 }

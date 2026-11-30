@@ -3,6 +3,7 @@
 // the suspended host to a KILL_ON_JOB_CLOSE job before its first resume.
 #include "frida-core.h"
 #include <windows.h>
+#include <shobjidl.h>
 #include <tlhelp32.h>
 #include <algorithm>
 #include <atomic>
@@ -25,10 +26,11 @@ static std::string utf8(const std::wstring&s){int n=WideCharToMultiByte(CP_UTF8,
 static std::string quote(const std::string&s){JsonNode*n=json_node_new(JSON_NODE_VALUE);json_node_set_string(n,s.c_str());gchar*raw=json_to_string(n,FALSE);std::string out(raw);g_free(raw);json_node_free(n);return out;}
 static std::wstring tempFlagPath(const std::string&name){wchar_t dir[MAX_PATH]={};DWORD n=GetTempPathW(MAX_PATH,dir);std::wstring base;if(n==0||n>=MAX_PATH){try{base=fs::temp_directory_path().wstring();}catch(...){base=L".";}}else{base=std::wstring(dir,n);}if(!base.empty()&&base.back()!=L'\\'&&base.back()!=L'/')base+=L'\\';return base+wide(name);}
 static std::string tempDirUtf8(){wchar_t dir[MAX_PATH]={};DWORD n=GetTempPathW(MAX_PATH,dir);std::wstring base;if(n==0||n>=MAX_PATH){try{base=fs::temp_directory_path().wstring();}catch(...){base=L".";}}else{base=std::wstring(dir,n);}if(!base.empty()&&base.back()!=L'\\'&&base.back()!=L'/')base+=L'\\';return utf8(base);}
-struct Config{std::string appid,sessionID,host,runtime,profile,inputs,out,stop,gate,closeAppidFile;std::int64_t seconds=0;bool hide=true,fixture=false;};
+struct Config{std::string appid,sessionID,host,runtime,profile,inputs,out,stop,gate,closeAppidFile;std::int64_t seconds=0;int targetPort=0;bool hide=true,fixture=false;};
 struct Attachment{FridaSession*session=nullptr;FridaScript*script=nullptr;};
+struct CloakedWindow{LONG_PTR exStyle=0;DWORD pid=0;bool usedSwHide=false;};
 struct Observer{
- Config cfg;FridaDeviceManager*manager=nullptr;FridaDevice*device=nullptr;HANDLE job=nullptr,login=nullptr;guint hostPID=0;std::map<DWORD,HANDLE>owned;std::map<DWORD,Attachment>sessions;std::mutex queueMutex,logMutex;std::queue<FridaChild*>children;std::set<DWORD>armedPids;std::atomic<bool>loginFailed{false};std::ofstream events;std::string source,navSource,navHookSource,xrefScanSource;std::map<guint,std::string>output;ULONGLONG began=GetTickCount64();
+ Config cfg;FridaDeviceManager*manager=nullptr;FridaDevice*device=nullptr;HANDLE job=nullptr,login=nullptr;guint hostPID=0;std::map<DWORD,HANDLE>owned;std::map<DWORD,Attachment>sessions;std::mutex queueMutex,logMutex;std::queue<FridaChild*>children;std::set<DWORD>armedPids;std::atomic<bool>loginFailed{false};std::ofstream events;std::string source,navSource,navHookSource,xrefScanSource;std::map<guint,std::string>output;ULONGLONG began=GetTickCount64();std::map<HWND,CloakedWindow>cloakedWindows;ITaskbarList*taskbar=nullptr;bool comInitialized=false;
  void log(const char*event,DWORD pid=0,const std::string&payload=""){std::lock_guard<std::mutex>lock(logMutex);std::string row="{\"event\":"+quote(event)+",\"elapsed\":"+std::to_string((GetTickCount64()-began)/1000.0)+",\"pid\":"+std::to_string(pid);if(!payload.empty())row+=",\"payload\":"+payload;row+="}";printf("%s\n",row.c_str());fflush(stdout);if(events){events<<row<<"\n";events.flush();}}
  bool remember(DWORD pid){if(owned.count(pid))return true;HANDLE h=OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION|SYNCHRONIZE|PROCESS_TERMINATE,FALSE,pid);if(!h)return false;owned[pid]=h;log("process.seen",pid);return true;}
  bool alive(DWORD pid){auto i=owned.find(pid);return i!=owned.end()&&WaitForSingleObject(i->second,0)==WAIT_TIMEOUT;}
@@ -54,12 +56,98 @@ struct Observer{
  }}GError*err=nullptr;frida_device_resume_sync(device,pid,nullptr,&err);if(err){g_error_free(err);log("child.resume_error",pid);}g_object_unref(c);}}
  void discover(){HANDLE snap=CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS,0);if(snap==INVALID_HANDLE_VALUE)return;PROCESSENTRY32W entry={sizeof(entry)};std::vector<std::pair<DWORD,DWORD>>all;if(Process32FirstW(snap,&entry))do{all.push_back({entry.th32ProcessID,entry.th32ParentProcessID});}while(Process32NextW(snap,&entry));CloseHandle(snap);for(size_t pass=0;pass<all.size();pass++){bool added=false;for(auto row:all)if(!owned.count(row.first)&&owned.count(row.second)&&alive(row.second)){if(remember(row.first))added=true;}if(!added)break;}}
  void armPidHook(){std::ifstream request(tempFlagPath("wmpf-jump-hook-pid.txt"));DWORD pid=0;if(!(request>>pid)||!pid)return;if(armedPids.count(pid))return;armedPids.insert(pid);if(!owned.count(pid)||!alive(pid)){log("jump_hook.pid_unavailable",pid);return;}if(sessions.count(pid)){log("jump_hook.pid_attached",pid);return;}std::ifstream nativeMode(tempFlagPath("wmpf-native-hook-mode.flag"));char mode=0;nativeMode>>mode;log("jump_hook.pid_attach",pid);attach(pid,mode=='1'?(navHookSource.empty()?navSource:navHookSource):(xrefScanSource.empty()?(navHookSource.empty()?navSource:navHookSource):xrefScanSource));}
- bool hideDisabled(){if(cfg.sessionID.empty())return false;auto path=tempFlagPath("wmpf-unhide-"+cfg.sessionID+".flag");return GetFileAttributesW(path.c_str())!=INVALID_FILE_ATTRIBUTES;}
- static BOOL CALLBACK hideWindow(HWND hwnd,LPARAM data){auto*self=(Observer*)data;DWORD pid=0;GetWindowThreadProcessId(hwnd,&pid);if(self->owned.count(pid)&&self->alive(pid)&&IsWindowVisible(hwnd))ShowWindow(hwnd,SW_HIDE);return TRUE;}
- bool initialize(){if(strcmp(frida_version_string(),"17.2.17")){log("worker.version_error");return false;}events.open(fs::u8path(cfg.out)/"events.jsonl",std::ios::app);manager=frida_device_manager_new();GError*err=nullptr;device=frida_device_manager_get_device_by_type_sync(manager,FRIDA_DEVICE_TYPE_LOCAL,5000,nullptr,&err);if(!device){if(err)g_error_free(err);return false;}job=CreateJobObjectW(nullptr,nullptr);JOBOBJECT_EXTENDED_LIMIT_INFORMATION info={};info.BasicLimitInformation.LimitFlags=JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;if(!job||!SetInformationJobObject(job,JobObjectExtendedLimitInformation,&info,sizeof(info)))return false;std::string event="Local\\WmpfNativeLogin_"+std::to_string(GetCurrentProcessId())+"_"+std::to_string(GetTickCount64());login=CreateEventW(nullptr,TRUE,FALSE,wide(event).c_str());if(!login)return false;source="const launchConfig={appid:"+quote(cfg.appid)+"};\n"+observationSource+"\n"+debugSource;
+ void ensureTaskbar(){
+  if(taskbar)return;
+  HRESULT hr=CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED);
+  if(SUCCEEDED(hr))comInitialized=true;
+  if(SUCCEEDED(hr)||hr==RPC_E_CHANGED_MODE){
+   ITaskbarList*tb=nullptr;
+   if(SUCCEEDED(CoCreateInstance(CLSID_TaskbarList,nullptr,CLSCTX_INPROC_SERVER,IID_ITaskbarList,(void**)&tb))&&tb){
+    if(SUCCEEDED(tb->HrInit()))taskbar=tb;
+    else tb->Release();
+   }
+  }
+ }
+ bool shouldHideWindow(){
+  if(!cfg.sessionID.empty()){
+   std::ifstream modeFile(tempFlagPath("wmpf-window-mode-"+cfg.sessionID+".txt"));
+   std::string mode;
+   if(modeFile>>mode){
+    if(mode=="show")return false;
+    if(mode=="hide")return true;
+   }
+   auto unhidePath=tempFlagPath("wmpf-unhide-"+cfg.sessionID+".flag");
+   if(GetFileAttributesW(unhidePath.c_str())!=INVALID_FILE_ATTRIBUTES)return false;
+  }
+  return cfg.hide;
+ }
+ void pruneClosedWindows(){
+  for(auto it=cloakedWindows.begin();it!=cloakedWindows.end();){
+   if(!IsWindow(it->first))it=cloakedWindows.erase(it);
+   else ++it;
+  }
+ }
+ void cloakOneWindow(HWND hwnd,DWORD pid){
+  if(cloakedWindows.count(hwnd))return;
+  ensureTaskbar();
+  LONG_PTR origEx=GetWindowLongPtrW(hwnd,GWL_EXSTYLE);
+  LONG_PTR newEx=(origEx|WS_EX_LAYERED|WS_EX_TRANSPARENT|WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE)&~static_cast<LONG_PTR>(WS_EX_APPWINDOW);
+  SetLastError(0);
+  SetWindowLongPtrW(hwnd,GWL_EXSTYLE,newEx);
+  // Keep WS_VISIBLE true so Chromium's compositor keeps producing screencast frames
+  // while the window is invisible, click-through, and absent from the taskbar.
+  bool layeredOk=SetLayeredWindowAttributes(hwnd,0,0,LWA_ALPHA)!=FALSE;
+  CloakedWindow st{origEx,pid,false};
+  if(layeredOk){
+   if(taskbar)taskbar->DeleteTab(hwnd);
+   SetWindowPos(hwnd,HWND_BOTTOM,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE|SWP_FRAMECHANGED);
+  }else{
+   SetWindowLongPtrW(hwnd,GWL_EXSTYLE,origEx);
+   ShowWindow(hwnd,SW_HIDE);
+   st.usedSwHide=true;
+  }
+  cloakedWindows[hwnd]=st;
+  log("window.cloaked",pid,"{\"hwnd\":"+std::to_string(reinterpret_cast<uintptr_t>(hwnd))+",\"layered\":"+(layeredOk?"true":"false")+"}");
+ }
+ void restoreHiddenWindows(){
+  if(cloakedWindows.empty())return;
+  ensureTaskbar();
+  for(const auto&kv:cloakedWindows){
+   HWND hwnd=kv.first;
+   const CloakedWindow&st=kv.second;
+   if(!IsWindow(hwnd))continue;
+   if(st.usedSwHide){
+    ShowWindow(hwnd,SW_SHOWNOACTIVATE);
+   }else{
+    SetLayeredWindowAttributes(hwnd,0,255,LWA_ALPHA);
+    SetWindowLongPtrW(hwnd,GWL_EXSTYLE,st.exStyle);
+    if(taskbar)taskbar->AddTab(hwnd);
+    ShowWindow(hwnd,SW_SHOWNOACTIVATE);
+    SetWindowPos(hwnd,HWND_TOP,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE|SWP_FRAMECHANGED|SWP_SHOWWINDOW);
+    RedrawWindow(hwnd,nullptr,nullptr,RDW_INVALIDATE|RDW_ERASE|RDW_FRAME|RDW_ALLCHILDREN);
+   }
+   log("window.restored",st.pid,"{\"hwnd\":"+std::to_string(reinterpret_cast<uintptr_t>(hwnd))+"}");
+  }
+  cloakedWindows.clear();
+ }
+ static BOOL CALLBACK hideWindow(HWND hwnd,LPARAM data){
+  auto*self=(Observer*)data;
+  DWORD pid=0;
+  GetWindowThreadProcessId(hwnd,&pid);
+  if(pid==0||pid==self->hostPID)return TRUE;
+  if(!self->owned.count(pid)||!self->alive(pid))return TRUE;
+  if(!IsWindowVisible(hwnd))return TRUE;
+  self->cloakOneWindow(hwnd,pid);
+  return TRUE;
+ }
+ bool initialize(){if(strcmp(frida_version_string(),"17.2.17")){log("worker.version_error");return false;}events.open(fs::u8path(cfg.out)/"events.jsonl",std::ios::app);manager=frida_device_manager_new();GError*err=nullptr;device=frida_device_manager_get_device_by_type_sync(manager,FRIDA_DEVICE_TYPE_LOCAL,5000,nullptr,&err);if(!device){if(err)g_error_free(err);return false;}job=CreateJobObjectW(nullptr,nullptr);JOBOBJECT_EXTENDED_LIMIT_INFORMATION info={};info.BasicLimitInformation.LimitFlags=JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;if(!job||!SetInformationJobObject(job,JobObjectExtendedLimitInformation,&info,sizeof(info)))return false;std::string event="Local\\WmpfNativeLogin_"+std::to_string(GetCurrentProcessId())+"_"+std::to_string(GetTickCount64());login=CreateEventW(nullptr,TRUE,FALSE,wide(event).c_str());if(!login)return false;std::string cfgPreamble="const launchConfig={appid:"+quote(cfg.appid)+",sessionId:"+quote(cfg.sessionID)+",targetPort:"+std::to_string(cfg.targetPort)+"};\n";source=cfgPreamble+observationSource+"\n"+debugSource;
 #ifdef NATIVE_APPID_HOOK_SOURCE
 source += "\n";
 source += NATIVE_APPID_HOOK_SOURCE;
+#endif
+#ifdef NATIVE_DEVTOOLS_FILTER_SOURCE
+source += "\n";
+source += NATIVE_DEVTOOLS_FILTER_SOURCE;
 #endif
 #ifdef NATIVE_XREF_SCAN_SOURCE
  {
@@ -87,13 +175,13 @@ source += NATIVE_APPID_HOOK_SOURCE;
 // generated by native/worker/build.ps1; when absent the read-only navSource
 // above remains active.
 #ifdef NATIVE_APPID_HOOK_SOURCE
-navHookSource = NATIVE_APPID_HOOK_SOURCE;
+navHookSource = cfgPreamble + NATIVE_APPID_HOOK_SOURCE;
 #endif
 #ifdef NATIVE_XREF_SCAN_SOURCE
 xrefScanSource = NATIVE_XREF_SCAN_SOURCE;
 #endif
 g_signal_connect(device,"child-added",G_CALLBACK(childAdded),this);g_signal_connect(device,"output",G_CALLBACK(onOutput),this);
- std::vector<std::string>env={"WMPF_APPID="+cfg.appid,"WMPF_ROOT="+cfg.profile,"WMPF_RUNTIME_DIR="+cfg.runtime,"WMPF_DATA_DIR="+cfg.out,"WMPF_CLOSE_APPID_FILE="+cfg.closeAppidFile,"WMPF_LOGIN_BUF="+(fs::u8path(cfg.inputs)/"login.txt").u8string(),"WMPF_LAUNCH_CFG="+(fs::u8path(cfg.inputs)/"launch.bin").u8string(),"WMPF_LOGIN_EVENT="+event,"WMPF_USE_CB=1","WMPF_TEMP_DIR="+tempDirUtf8(),"WMPF_GERR=3000","WMPF_OBS="+std::to_string(cfg.seconds),"WMPF_LOGIN_DELAY=4000","WMPF_OBS_KEEP=1"};
+ std::vector<std::string>env={"WMPF_APPID="+cfg.appid,"WMPF_ROOT="+cfg.profile,"WMPF_RUNTIME_DIR="+cfg.runtime,"WMPF_DATA_DIR="+cfg.out,"WMPF_CLOSE_APPID_FILE="+cfg.closeAppidFile,"WMPF_LOGIN_BUF="+(fs::u8path(cfg.inputs)/"login.txt").u8string(),"WMPF_LAUNCH_CFG="+(fs::u8path(cfg.inputs)/"launch.bin").u8string(),"WMPF_LOGIN_EVENT="+event,"WMPF_USE_CB=1","WMPF_FORCE_LOGIN=1","WMPF_TEMP_DIR="+tempDirUtf8(),"WMPF_GERR=3000","WMPF_OBS="+std::to_string(cfg.seconds),"WMPF_LOGIN_DELAY=4000","WMPF_OBS_KEEP=1"};
  if(const char*authFlow=getenv("WMPF_AUTH_FLOW"))env.push_back(std::string("WMPF_AUTH_FLOW=")+authFlow);
  // The host window (L"wmpf host") is only a hidden top-level HWND for runtime
  // init — it is NOT the mini-program window (that belongs to the browser
@@ -107,9 +195,12 @@ g_signal_connect(device,"child-added",G_CALLBACK(childAdded),this);g_signal_conn
  std::ifstream kind(fs::u8path(cfg.inputs)/"game_type.txt");std::string game;kind>>game;if(game=="2"||game=="3")env.push_back("WMPF_GAME_TYPE="+game);
  auto opts=frida_spawn_options_new();std::vector<gchar*>argv={(gchar*)cfg.host.c_str()};if(cfg.fixture)argv.push_back((gchar*)"--fixture-host");frida_spawn_options_set_argv(opts,argv.data(),(gint)argv.size());std::vector<std::string>envp;gchar**base=g_get_environ();for(int i=0;base[i];i++)if(_strnicmp(base[i],"WMPF_",5)!=0)envp.push_back(base[i]);g_strfreev(base);for(auto&v:env)envp.push_back(v);std::vector<gchar*>ep;for(auto&v:envp)ep.push_back(v.data());frida_spawn_options_set_envp(opts,ep.data(),(gint)ep.size());frida_spawn_options_set_cwd(opts,fs::u8path(cfg.host).parent_path().u8string().c_str());frida_spawn_options_set_stdio(opts,FRIDA_STDIO_PIPE);hostPID=frida_device_spawn_sync(device,cfg.host.c_str(),opts,nullptr,&err);g_object_unref(opts);if(err||!hostPID){if(err)g_error_free(err);log("host.spawn_error");return false;}HANDLE h=OpenProcess(PROCESS_SET_QUOTA|PROCESS_TERMINATE,FALSE,hostPID);bool assigned=h&&AssignProcessToJobObject(job,h);if(h)CloseHandle(h);remember(hostPID);if(!assigned){log("host.job_error",hostPID);return false;}if(!attach(hostPID))return false;frida_session_enable_child_gating_sync(sessions[hostPID].session,nullptr,&err);if(err){g_error_free(err);return false;}frida_device_resume_sync(device,hostPID,nullptr,&err);if(err){g_error_free(err);return false;}log("worker.started",hostPID);return true;
  }
- int run(){bool ok=initialize();if(ok){ULONGLONG began=GetTickCount64();while((cfg.seconds==0||(GetTickCount64()-began)/1000ULL<static_cast<ULONGLONG>(cfg.seconds))&&alive(hostPID)&&!loginFailed){while(g_main_context_pending(nullptr))g_main_context_iteration(nullptr,FALSE);drain();discover();armPidHook();if(cfg.hide&&!hideDisabled())EnumWindows(hideWindow,(LPARAM)this);if(fs::exists(fs::u8path(cfg.stop)))break;Sleep(50);}}cleanup();return ok&&!loginFailed?0:1;}
+ int run(){bool ok=initialize();if(ok){ULONGLONG began=GetTickCount64();while((cfg.seconds==0||(GetTickCount64()-began)/1000ULL<static_cast<ULONGLONG>(cfg.seconds))&&alive(hostPID)&&!loginFailed){while(g_main_context_pending(nullptr))g_main_context_iteration(nullptr,FALSE);drain();discover();armPidHook();pruneClosedWindows();if(shouldHideWindow())EnumWindows(hideWindow,(LPARAM)this);else restoreHiddenWindows();if(fs::exists(fs::u8path(cfg.stop)))break;Sleep(50);}}cleanup();return ok&&!loginFailed?0:1;}
  void cleanup(){
   log("cleanup.begin",hostPID);
+  if(taskbar){taskbar->Release();taskbar=nullptr;}
+  if(comInitialized){CoUninitialize();comInitialized=false;}
+  cloakedWindows.clear();
   discover();
   // Kill the job before detach: a blocked Frida call must not keep the host alive.
   if(job)TerminateJobObject(job,0);
@@ -133,4 +224,4 @@ g_signal_connect(device,"child-added",G_CALLBACK(childAdded),this);g_signal_conn
  }
 };
 static int fixture(bool browser){if(browser){Sleep(15000);return 0;}wchar_t exe[32768];GetModuleFileNameW(nullptr,exe,32768);std::wstring cmd=L"\""+std::wstring(exe)+L"\" --fixture-browser";STARTUPINFOW si={sizeof(si)};PROCESS_INFORMATION pi={};if(!CreateProcessW(nullptr,cmd.data(),nullptr,nullptr,FALSE,CREATE_NO_WINDOW,nullptr,nullptr,&si,&pi))return 4;CloseHandle(pi.hThread);CloseHandle(pi.hProcess);Sleep(15000);return 0;}
-int wmain(int argc,wchar_t**argv){if(argc==2&&!wcscmp(argv[1],L"--fixture-browser"))return fixture(true);if(argc==2&&!wcscmp(argv[1],L"--fixture-host"))return fixture(false);if(argc!=3||wcscmp(argv[1],L"--config"))return 2;std::ifstream file(fs::path(argv[2]),std::ios::binary);std::string raw((std::istreambuf_iterator<char>(file)),{});if(raw.empty()||raw.size()>65536)return 2;frida_init();auto p=json_parser_new();if(!json_parser_load_from_data(p,raw.c_str(),raw.size(),nullptr))return 2;JsonNode*n=json_parser_get_root(p);if(!JSON_NODE_HOLDS_OBJECT(n))return 2;auto o=json_node_get_object(n);auto str=[&](const char*k){return std::string(json_object_get_string_member_with_default(o,k,""));};Observer worker;worker.cfg={str("appid"),str("session_id"),str("host"),str("runtime"),str("data_root"),str("input_dir"),str("out"),str("stop_file"),str("gate_file"),str("close_appid_file"),(std::int64_t)json_object_get_int_member_with_default(o,"seconds",0),(bool)json_object_get_boolean_member_with_default(o,"hide_window",TRUE),(bool)json_object_get_boolean_member_with_default(o,"fixture",FALSE)};g_object_unref(p);if(worker.cfg.seconds<0||worker.cfg.host.empty()||worker.cfg.gate.empty()||worker.cfg.out.empty())return 2;ULONGLONG deadline=GetTickCount64()+10000;while(!fs::exists(fs::u8path(worker.cfg.gate))){if(GetTickCount64()>deadline)return 3;Sleep(20);}return worker.run();}
+int wmain(int argc,wchar_t**argv){if(argc==2&&!wcscmp(argv[1],L"--fixture-browser"))return fixture(true);if(argc==2&&!wcscmp(argv[1],L"--fixture-host"))return fixture(false);if(argc!=3||wcscmp(argv[1],L"--config"))return 2;std::ifstream file(fs::path(argv[2]),std::ios::binary);std::string raw((std::istreambuf_iterator<char>(file)),{});if(raw.empty()||raw.size()>65536)return 2;frida_init();auto p=json_parser_new();if(!json_parser_load_from_data(p,raw.c_str(),raw.size(),nullptr))return 2;JsonNode*n=json_parser_get_root(p);if(!JSON_NODE_HOLDS_OBJECT(n))return 2;auto o=json_node_get_object(n);auto str=[&](const char*k){return std::string(json_object_get_string_member_with_default(o,k,""));};Observer worker;worker.cfg={str("appid"),str("session_id"),str("host"),str("runtime"),str("data_root"),str("input_dir"),str("out"),str("stop_file"),str("gate_file"),str("close_appid_file"),(std::int64_t)json_object_get_int_member_with_default(o,"seconds",0),(int)json_object_get_int_member_with_default(o,"target_port",0),(bool)json_object_get_boolean_member_with_default(o,"hide_window",TRUE),(bool)json_object_get_boolean_member_with_default(o,"fixture",FALSE)};g_object_unref(p);if(worker.cfg.seconds<0||worker.cfg.host.empty()||worker.cfg.gate.empty()||worker.cfg.out.empty())return 2;ULONGLONG deadline=GetTickCount64()+10000;while(!fs::exists(fs::u8path(worker.cfg.gate))){if(GetTickCount64()>deadline)return 3;Sleep(20);}return worker.run();}

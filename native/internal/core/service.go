@@ -92,6 +92,15 @@ func (s *Service) listingState(ctx context.Context, id string) (launch.Listing, 
 	return row, row.State == "unlisted"
 }
 
+func (s *Service) freshSessionRow(id string) any {
+	for _, row := range s.Sessions() {
+		if sid, _ := row["session_id"].(string); sid == id {
+			return row
+		}
+	}
+	return map[string]any{"session_id": id}
+}
+
 func (s *Service) sessionWebsocket(id string) string {
 	for _, row := range s.Sessions() {
 		if sid, _ := row["session_id"].(string); sid == id {
@@ -107,8 +116,24 @@ func (s *Service) directJump(ctx context.Context, target string) error {
 	if conn == nil || s.session == nil {
 		return errors.New("CDP 未连接，无法直接跳转")
 	}
-	expr := fmt.Sprintf(`(() => { const b=window.WeixinJSBridge; if(!b||typeof b.invoke!=='function') return {ok:false}; b.invoke('navigateToMiniProgram',{appId:%q,envVersion:'release'},function(){}); return {ok:true}; })()`, target)
-	raw, err := conn.Send(ctx, "Runtime.evaluate", map[string]any{"expression": expr, "returnByValue": true}, "")
+	expr := fmt.Sprintf(`(() => new Promise(resolve => {
+  const frames = [window, ...Array.from(document.querySelectorAll('iframe')).map(f => f.contentWindow).filter(Boolean)];
+  for (const w of frames) {
+    const b = w.WeixinJSBridge || (w.wx && typeof w.wx.invoke === 'function' ? w.wx : null);
+    if (!b || typeof b.invoke !== 'function') continue;
+    let settled = false;
+    const finish = ok => { if (!settled) { settled = true; resolve({ok: !!ok}); } };
+    try {
+      b.invoke('navigateToMiniProgram', {appId:%q, envVersion:'release'},
+        res => finish(!res || !res.errMsg || res.errMsg.indexOf(':ok') !== -1),
+        () => finish(false));
+      setTimeout(() => finish(false), 8000);
+    } catch (e) { finish(false); }
+    return;
+  }
+  resolve({ok:false});
+}))()`, target)
+	raw, err := conn.Send(ctx, "Runtime.evaluate", map[string]any{"expression": expr, "returnByValue": true, "awaitPromise": true}, "")
 	if err != nil {
 		return err
 	}
@@ -195,12 +220,61 @@ func (s *Service) markTwoHop(sessionID string, fn func(*twoHopSession)) {
 	s.twoHop[sessionID] = hop
 }
 
-func (s *Service) unhideSession(sessionID string) {
+// SetSessionWindowHidden toggles visibility of owned mini-program windows for a
+// running session via the worker's control files, without restarting the bridge.
+func (s *Service) SetSessionWindowHidden(sessionID string, hidden bool) error {
 	if !validSessionID(sessionID) {
-		return
+		return errors.New("session_id 无效")
 	}
-	path := filepath.Join(os.TempDir(), "wmpf-unhide-"+sessionID+".flag")
-	_ = os.WriteFile(path, []byte("1"), 0600)
+	modePath := filepath.Join(os.TempDir(), "wmpf-window-mode-"+sessionID+".txt")
+	unhidePath := filepath.Join(os.TempDir(), "wmpf-unhide-"+sessionID+".flag")
+	if hidden {
+		if err := os.WriteFile(modePath, []byte("hide"), 0600); err != nil {
+			return err
+		}
+		_ = os.Remove(unhidePath)
+	} else {
+		if err := os.WriteFile(modePath, []byte("show"), 0600); err != nil {
+			return err
+		}
+		if err := os.WriteFile(unhidePath, []byte("1"), 0600); err != nil {
+			return err
+		}
+	}
+	if setter, ok := s.Runtime.(interface {
+		SetWindowHidden(string, bool) bool
+	}); ok {
+		setter.SetWindowHidden(sessionID, hidden)
+	}
+	s.markTwoHop(sessionID, func(h *twoHopSession) {
+		h.TargetRevealed = !hidden
+	})
+	return nil
+}
+
+// finishTwoHopWindow closes the hidden bridge applet first and only reveals the
+// target mini-program window when the user did not ask to hide it. Waiting
+// briefly after CloseApplet lets the bridge HWND close before restoring windows
+// so the bridge never flashes on screen.
+func (s *Service) finishTwoHopWindow(ctx context.Context, sid string, hop *twoHopSession) {
+	s.closeBridgeSession(sid, hop.LauncherAppID)
+	hop.TargetActive = true
+	hop.BridgeClosed = true
+	if !hop.UserHideWindow {
+		timer := time.NewTimer(350 * time.Millisecond)
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			timer.Stop()
+		}
+		_ = s.SetSessionWindowHidden(sid, false)
+		hop.TargetRevealed = true
+	}
+	s.markTwoHop(sid, func(h *twoHopSession) {
+		h.TargetActive = true
+		h.BridgeClosed = true
+		h.TargetRevealed = hop.TargetRevealed
+	})
 }
 
 // closeBridgeSession asks the owned host to call IAppletManagerV3::CloseApplet
@@ -271,12 +345,19 @@ func annotateLaunch(row any, target string, hop twoHopSession) any {
 	if !ok {
 		obj = map[string]any{}
 	}
+	active, _ := obj["active_appid"].(string)
 	obj["appid"] = target
 	obj["requested_appid"] = target
+	obj["active_appid"] = active
+	obj["jumped"] = active == target
 	obj["launch_mode"] = "two_hop"
 	obj["listing_state"] = hop.ListingState
 	obj["bridge_hidden"] = hop.BridgeHidden
 	obj["bridge_closed"] = hop.BridgeClosed
+	obj["requested_hide_window"] = hop.UserHideWindow
+	if hop.TargetActive {
+		obj["hide_window"] = !hop.TargetRevealed
+	}
 	return obj
 }
 
@@ -287,6 +368,8 @@ type twoHopSession struct {
 	TargetActive   bool
 	BridgeHidden   bool
 	BridgeClosed   bool
+	UserHideWindow bool
+	TargetRevealed bool
 }
 
 type Service struct {
@@ -320,6 +403,8 @@ type Service struct {
 	lastAccountCheck time.Time
 	connection       sync.Mutex
 	session          *cdp.Session
+	cdpPool          map[string]*cdp.Session
+	activeWS         string
 }
 
 func New(p app.Paths) *Service {
@@ -392,15 +477,33 @@ func New(p app.Paths) *Service {
 }
 func (s *Service) Close() {
 	s.mu.Lock()
-	if s.session != nil {
-		s.session.Close()
-		s.session = nil
+	toClose := []*cdp.Session{}
+	seen := map[*cdp.Session]bool{}
+	for _, conn := range s.cdpPool {
+		if conn != nil && !seen[conn] {
+			seen[conn] = true
+			toClose = append(toClose, conn)
+		}
 	}
+	if s.session != nil && !seen[s.session] {
+		toClose = append(toClose, s.session)
+	}
+	s.cdpPool = nil
+	s.session = nil
+	s.activeWS = ""
 	s.mu.Unlock()
+	for _, conn := range toClose {
+		conn.Close()
+	}
 	if s.Runtime != nil {
 		s.Runtime.Close()
 	}
-	s.Jobs.Close()
+	if s.Dump != nil {
+		s.Dump.Stop()
+	}
+	if s.Jobs != nil {
+		s.Jobs.Close()
+	}
 }
 func (s *Service) Sessions() []map[string]any {
 	rows := []map[string]any{}
@@ -419,20 +522,21 @@ func (s *Service) Sessions() []map[string]any {
 		if !ok {
 			continue
 		}
-		display := any(hop.RequestedAppID)
-		if hop.TargetActive {
-			if active, ok := row["active_appid"].(string); ok && active == hop.RequestedAppID {
-				display = active
-			}
+		active, _ := row["active_appid"].(string)
+		targetActive := active == hop.RequestedAppID
+		display := any(hop.LauncherAppID)
+		if targetActive {
+			display = hop.RequestedAppID
 		}
 		row["appid"] = display
 		row["requested_appid"] = hop.RequestedAppID
-		row["active_appid"] = display
+		row["active_appid"] = active
 		row["launch_mode"] = "two_hop"
 		row["listing_state"] = hop.ListingState
-		row["jumped"] = hop.TargetActive || row["active_appid"] != hop.LauncherAppID
+		row["jumped"] = targetActive
 		row["bridge_hidden"] = hop.BridgeHidden
 		row["bridge_closed"] = hop.BridgeClosed
+		row["requested_hide_window"] = hop.UserHideWindow
 	}
 	return rows
 }
@@ -447,8 +551,60 @@ func integer(args map[string]any, key string) int {
 	return 0
 }
 func boolean(args map[string]any, key string) bool { b, _ := args[key].(bool); return b }
-func (s *Service) current() *cdp.Session           { s.mu.Lock(); defer s.mu.Unlock(); return s.session }
-func notConnected() map[string]any                 { return map[string]any{"ok": false, "error": "先调 cdp_connect"} }
+func (s *Service) current() *cdp.Session { s.mu.Lock(); defer s.mu.Unlock(); return s.session }
+
+// SelectSession switches the active CDP connection to the specified running
+// session without closing connections owned by other concurrent bridges.
+func (s *Service) SelectSession(ctx context.Context, sid string) (map[string]any, error) {
+	ws := s.sessionWebsocket(sid)
+	if ws == "" {
+		return map[string]any{"ok": false, "session_id": sid, "error": "会话未就绪或不存在"}, nil
+	}
+	s.mu.Lock()
+	existing := s.cdpPool[ws]
+	if existing != nil {
+		s.activeWS = ws
+		s.session = existing
+		s.mu.Unlock()
+		return map[string]any{"ok": true, "session_id": sid, "cdp_websocket": ws, "reused": true}, nil
+	}
+	s.mu.Unlock()
+	res, err := s.connect(ctx, ws, "")
+	if err != nil {
+		return nil, err
+	}
+	if m, ok := res.(map[string]any); ok {
+		m["session_id"] = sid
+		m["cdp_websocket"] = ws
+		return m, nil
+	}
+	return map[string]any{"ok": true, "session_id": sid, "cdp_websocket": ws}, nil
+}
+
+func (s *Service) connForArgs(ctx context.Context, args map[string]any) *cdp.Session {
+	sid := strings.TrimSpace(str(args, "session_id"))
+	if sid == "" {
+		return s.current()
+	}
+	ws := s.sessionWebsocket(sid)
+	if ws == "" {
+		return nil
+	}
+	s.mu.Lock()
+	conn := s.cdpPool[ws]
+	s.mu.Unlock()
+	if conn != nil {
+		return conn
+	}
+	if _, err := s.connect(ctx, ws, ""); err != nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.cdpPool[ws]
+}
+
+func notConnected() map[string]any { return map[string]any{"ok": false, "error": "先调 cdp_connect"} }
 func (s *Service) Call(ctx context.Context, name string, args map[string]any) (any, error) {
 	switch name {
 	case "search_mini_programs":
@@ -506,7 +662,7 @@ func (s *Service) Call(ctx context.Context, name string, args map[string]any) (a
 		if len(pk) > 0 {
 			packageSource = pk[0].Source
 		}
-		return map[string]any{"appid": id, "display_appid": id, "listing_state": listing.State, "listed": listing.Listed, "launch_mode_hint": map[bool]string{true: "direct", false: "two_hop"}[listing.Listed], "package_source": packageSource, "indexed": indexed, "packages": pk, "package_bytes": total, "packages_all_encrypted": all, "plaintext_file_count": pt.PlaintextFiles, "base_library": libs}, nil
+		return map[string]any{"appid": id, "display_appid": id, "listing_state": listing.State, "listing_reason": listing.Reason, "listed": listing.Listed, "launch_mode_hint": map[bool]string{true: "direct", false: "two_hop"}[listing.Listed], "package_source": packageSource, "indexed": indexed, "packages": pk, "package_bytes": total, "packages_all_encrypted": all, "plaintext_file_count": pt.PlaintextFiles, "base_library": libs}, nil
 	case "extract_api_surface":
 		id := str(args, "appid")
 		if id == "" {
@@ -621,15 +777,26 @@ func (s *Service) Call(ctx context.Context, name string, args map[string]any) (a
 			}
 			launchAppID = s.BridgeAppID
 			hop.LauncherAppID = s.BridgeAppID
-			hop.BridgeHidden = true
+		}
+		userHide := false
+		if s.Config != nil {
+			if cv, cerr := s.Config.Read(); cerr == nil {
+				userHide, _ = cv["hide_miniapp_window"].(bool)
+			}
 		}
 		var hide *bool
 		if b, ok := args["hide_window"].(bool); ok {
+			userHide = b
 			hide = &b
 		}
+		hop.UserHideWindow = userHide
 		if twoHop {
+			// Always keep the temporary bridge applet hidden while jumping; once the
+			// target applet becomes active, finishTwoHopWindow restores the target
+			// window iff userHide is false.
 			hidden := true
 			hide = &hidden
+			hop.BridgeHidden = true
 		}
 		launchOnce := func() (any, error) {
 			return s.Runtime.Launch(ctx, launchAppID, str(args, "path"), seconds, hide)
@@ -644,6 +811,7 @@ func (s *Service) Call(ctx context.Context, name string, args map[string]any) (a
 		result, err := launchOnce()
 		if twoHop {
 			s.rememberTwoHop(sessionID(result), hop)
+			_ = armNativeJumpHookForSession(sessionID(result), target)
 		}
 		waitReady, _ := args["wait_ready"].(bool)
 		if err != nil || (!waitReady && !twoHop) {
@@ -676,16 +844,9 @@ func (s *Service) Call(ctx context.Context, name string, args map[string]any) (a
 					err = s.waitTargetActive(ctx, sessionID(result), target)
 				}
 				if err == nil {
-					s.markTwoHop(sessionID(result), func(h *twoHopSession) {
-						h.TargetActive = true
-						h.BridgeClosed = true
-					})
-					s.unhideSession(sessionID(result))
-					s.closeBridgeSession(sessionID(result), hop.LauncherAppID)
-					hop.TargetActive = true
-					hop.BridgeClosed = true
+					s.finishTwoHopWindow(ctx, sessionID(result), &hop)
 				}
-				ready = annotateLaunch(ready, target, hop)
+				ready = annotateLaunch(s.freshSessionRow(sessionID(result)), target, hop)
 			}
 			return ready, err
 		}
@@ -718,6 +879,7 @@ func (s *Service) Call(ctx context.Context, name string, args map[string]any) (a
 		}
 		if twoHop {
 			s.rememberTwoHop(sessionID(result), hop)
+			_ = armNativeJumpHookForSession(sessionID(result), target)
 		}
 		if twoHop {
 			ready, err = s.waitBridgeReady(ctx, sessionID(result))
@@ -737,16 +899,9 @@ func (s *Service) Call(ctx context.Context, name string, args map[string]any) (a
 					err = s.waitTargetActive(ctx, sessionID(result), target)
 				}
 				if err == nil {
-					s.markTwoHop(sessionID(result), func(h *twoHopSession) {
-						h.TargetActive = true
-						h.BridgeClosed = true
-					})
-					s.unhideSession(sessionID(result))
-					s.closeBridgeSession(sessionID(result), hop.LauncherAppID)
-					hop.TargetActive = true
-					hop.BridgeClosed = true
+					s.finishTwoHopWindow(ctx, sessionID(result), &hop)
 				}
-				ready = annotateLaunch(ready, target, hop)
+				ready = annotateLaunch(s.freshSessionRow(sessionID(result)), target, hop)
 			}
 			return ready, err
 		}
@@ -759,18 +914,44 @@ func (s *Service) Call(ctx context.Context, name string, args map[string]any) (a
 		if s.Runtime == nil {
 			return map[string]any{"ok": false, "session_id": sid, "state": "unknown", "reason": "找不到此会话"}, nil
 		}
+		closingWS := s.sessionWebsocket(sid)
 		_ = os.Remove(filepath.Join(os.TempDir(), "wmpf-unhide-"+sid+".flag"))
+		_ = os.Remove(filepath.Join(os.TempDir(), "wmpf-window-mode-"+sid+".txt"))
 		_ = os.Remove(filepath.Join(os.TempDir(), "wmpf-close-bridge-"+sid+".txt"))
+		clearNativeJumpHookForSession(sid)
+		var closingConn *cdp.Session
 		s.mu.Lock()
 		delete(s.twoHop, sid)
+		if closingWS != "" && s.cdpPool != nil {
+			closingConn = s.cdpPool[closingWS]
+			delete(s.cdpPool, closingWS)
+			if s.activeWS == closingWS {
+				s.activeWS = ""
+				s.session = nil
+				for ws, conn := range s.cdpPool {
+					s.activeWS = ws
+					s.session = conn
+					break
+				}
+			}
+		}
 		s.mu.Unlock()
+		if closingConn != nil {
+			closingConn.Close()
+		}
 		return s.Runtime.CloseSession(ctx, sid)
 	case "cdp_local_targets":
 		return s.targets(ctx, str(args, "base"))
 	case "cdp_connect":
-		return s.connect(ctx, str(args, "base"), str(args, "target_substr"))
+		base := str(args, "base")
+		if sid := strings.TrimSpace(str(args, "session_id")); sid != "" {
+			if ws := s.sessionWebsocket(sid); ws != "" {
+				base = ws
+			}
+		}
+		return s.connect(ctx, base, str(args, "target_substr"))
 	case "cdp_evaluate":
-		conn := s.current()
+		conn := s.connForArgs(ctx, args)
 		if conn == nil {
 			return notConnected(), nil
 		}
@@ -779,7 +960,7 @@ func (s *Service) Call(ctx context.Context, name string, args map[string]any) (a
 		if str(args, "method") == "Page.getFrameTree" {
 			return map[string]any{"ok": false, "error": "当前引擎禁用 Page.getFrameTree：已确认帧过滤器缺陷"}, nil
 		}
-		conn := s.current()
+		conn := s.connForArgs(ctx, args)
 		if conn == nil {
 			return notConnected(), nil
 		}
@@ -1070,13 +1251,27 @@ func (s *Service) targets(ctx context.Context, base string) (any, error) {
 	return map[string]any{"base": base, "version": version, "targets": targets}, nil
 }
 func (s *Service) preferredCDPBase(base string) string {
-	if base != "ws://127.0.0.1:62000" {
+	if base != "" && base != "ws://127.0.0.1:62000" {
 		return base
 	}
-	for _, row := range s.Sessions() {
+	sessions := s.Sessions()
+	s.mu.Lock()
+	active := s.activeWS
+	s.mu.Unlock()
+	if active != "" {
+		for _, row := range sessions {
+			if ws, _ := row["cdp_websocket"].(string); ws == active {
+				return ws
+			}
+		}
+	}
+	for _, row := range sessions {
 		if ws, _ := row["cdp_websocket"].(string); ws != "" {
 			return ws
 		}
+	}
+	if base == "" {
+		return "ws://127.0.0.1:62000"
 	}
 	return base
 }
@@ -1132,10 +1327,15 @@ func (s *Service) connect(ctx context.Context, base, substr string) (any, error)
 		return nil, err
 	}
 	s.mu.Lock()
-	previous := s.session
+	if s.cdpPool == nil {
+		s.cdpPool = map[string]*cdp.Session{}
+	}
+	previous := s.cdpPool[ws]
+	s.cdpPool[ws] = conn
+	s.activeWS = ws
 	s.session = conn
 	s.mu.Unlock()
-	if previous != nil {
+	if previous != nil && previous != conn {
 		previous.Close()
 	}
 	var response map[string]any

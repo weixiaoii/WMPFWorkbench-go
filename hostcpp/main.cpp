@@ -2,6 +2,7 @@
 // 阶段：加载 host DLL -> 伪造线程环境 -> IBC -> QI -> handler -> 登录 -> LaunchApplet
 #include <windows.h>
 #include <tlhelp32.h>
+#include "utf8_path.h"
 #include "window_lifecycle.h"
 
 #include <cstdint>
@@ -9,6 +10,7 @@
 #include <cstdlib>
 #include <cstdio>
 #include <cstring>
+#include <iterator>
 #include <string>
 #include <utility>
 #include <vector>
@@ -188,7 +190,32 @@ static BOOL WINAPI DetourCPW(LPCWSTR app, LPWSTR cmdline,
         cmd += g_extraCmd;
     }
     // ★ E57：无论 g_extraCmd 是否被追加，CDP 端口都单独补（只对 WeChatAppEx）
-    if (g_cdpPort > 0 && cmd.find(L"WeChatAppEx") != std::wstring::npos &&
+    const bool isWeChatAppEx = cmd.find(L"WeChatAppEx") != std::wstring::npos ||
+                               (app && wcsstr(app, L"WeChatAppEx") != nullptr);
+    if (isWeChatAppEx) {
+        // Keep Chromium compositing and screencast active even when the window is
+        // unfocused, covered by DevTools, or cloaked with layered transparency.
+        if (cmd.find(L"--disable-backgrounding-occluded-windows") == std::wstring::npos) {
+            cmd += L" --disable-backgrounding-occluded-windows";
+        }
+        if (cmd.find(L"--disable-renderer-backgrounding") == std::wstring::npos) {
+            cmd += L" --disable-renderer-backgrounding";
+        }
+        if (cmd.find(L"--disable-background-timer-throttling") == std::wstring::npos) {
+            cmd += L" --disable-background-timer-throttling";
+        }
+        if (cmd.find(L"CalculateNativeWinOcclusion") == std::wstring::npos) {
+            const std::wstring dfFlag = L"--disable-features=";
+            size_t df = cmd.find(dfFlag);
+            if (df == std::wstring::npos) {
+                cmd += L" --disable-features=CalculateNativeWinOcclusion";
+            } else {
+                size_t insertPos = df + dfFlag.size();
+                cmd.insert(insertPos, L"CalculateNativeWinOcclusion,");
+            }
+        }
+    }
+    if (g_cdpPort > 0 && isWeChatAppEx &&
         cmd.find(L"--remote-debugging-port") == std::wstring::npos) {
         wchar_t buf[80];
         swprintf(buf, 80, L" --remote-debugging-port=%d --remote-allow-origins=*",
@@ -457,7 +484,9 @@ static LONG WINAPI OnCrash(EXCEPTION_POINTERS* ep) {
 
 // 崩溃上下文里不能用 CRT/printf（可能死锁），直接写文件
 static void RawLog(const char* text) {
-    HANDLE f = CreateFileA((g_dataDir + "\\crash.txt").c_str(),
+    std::wstring crashPath = Utf8ToWide(g_dataDir + "\\crash.txt");
+    if (crashPath.empty()) return;
+    HANDLE f = CreateFileW(crashPath.c_str(),
                            FILE_APPEND_DATA, FILE_SHARE_READ, nullptr,
                            OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (f != INVALID_HANDLE_VALUE) {
@@ -502,15 +531,7 @@ static void Pump(int ms) {
 
 static std::string ReadText(const std::string& name) {
     std::string p = name.size() > 2 && name[1] == ':' ? name : g_dataDir + "\\" + name;
-    FILE* f = nullptr;
-    if (fopen_s(&f, p.c_str(), "rb") != 0 || !f) return std::string();
-    std::string s;
-    char buf[8192];
-    size_t n;
-    while ((n = fread(buf, 1, sizeof(buf), f)) > 0) s.append(buf, n);
-    fclose(f);
-    while (!s.empty() && (s.back() == '\n' || s.back() == '\r')) s.pop_back();
-    return s;
+    return ReadTextUtf8Path(p);
 }
 
 static int CountChildren(DWORD parent, const wchar_t* exe) {
@@ -631,9 +652,9 @@ static void ReportUserDirs(const char* tag) {
     std::string p = g_rootDir + "\\users";
     printf("[%s] users dir: %s ->", tag, p.c_str());
     fflush(stdout);
-    WIN32_FIND_DATAA fd;
-    std::string pat = p + "\\*";
-    HANDLE h = FindFirstFileA(pat.c_str(), &fd);
+    WIN32_FIND_DATAW fd;
+    std::wstring pat = Utf8ToWide(p + "\\*");
+    HANDLE h = pat.empty() ? INVALID_HANDLE_VALUE : FindFirstFileW(pat.c_str(), &fd);
     if (h == INVALID_HANDLE_VALUE) {
         printf(" <missing>\n");
         return;
@@ -641,12 +662,13 @@ static void ReportUserDirs(const char* tag) {
     int n = 0;
     do {
         if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
-        if (strcmp(fd.cFileName, ".") == 0 || strcmp(fd.cFileName, "..") == 0) {
+        if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) {
             continue;
         }
-        printf(" %s", fd.cFileName);
+        std::string name = WideToUtf8(fd.cFileName);
+        printf(" %s", name.c_str());
         ++n;
-    } while (FindNextFileA(h, &fd) && n < 8);
+    } while (FindNextFileW(h, &fd) && n < 8);
     FindClose(h);
     printf(" (n=%d)\n", n);
     fflush(stdout);
@@ -677,31 +699,32 @@ int main() {
     }
     // ---- 对照实验参数（环境变量驱动，默认保持基线行为）----
     // Paths are relative to this bundled workspace when provided by the launcher.
-    if (const char* v = getenv("WMPF_RUNTIME_DIR")) {
-        if (*v) g_runtimeA = v;
+    if (std::string v = GetEnvUtf8(L"WMPF_RUNTIME_DIR"); !v.empty()) {
+        g_runtimeA = v;
     }
     if (g_runtimeA.empty()) {
-        char exe[MAX_PATH] = {};
-        GetModuleFileNameA(nullptr, exe, MAX_PATH);
-        std::string folder(exe);
-        folder = folder.substr(0, folder.find_last_of("\\/"));
-        folder = folder.substr(0, folder.find_last_of("\\/"));
-        g_runtimeA = folder + "\\runtime\\5.10.7300.414";
+        wchar_t exe[32768] = {};
+        DWORD length = GetModuleFileNameW(nullptr, exe, static_cast<DWORD>(std::size(exe)));
+        if (length > 0 && length < std::size(exe)) {
+            std::wstring folder(exe, length);
+            size_t cut = folder.find_last_of(L"\\/");
+            if (cut != std::wstring::npos) folder.resize(cut);
+            cut = folder.find_last_of(L"\\/");
+            if (cut != std::wstring::npos) folder.resize(cut);
+            g_runtimeA = WideToUtf8(folder + L"\\runtime\\5.10.7300.414");
+        }
     }
-    int needed = MultiByteToWideChar(CP_ACP, 0, g_runtimeA.c_str(), -1, nullptr, 0);
-    if (!needed) return 4;
-    std::vector<wchar_t> runtimePath(needed);
-    MultiByteToWideChar(CP_ACP, 0, g_runtimeA.c_str(), -1, runtimePath.data(), needed);
-    g_runtimeW.assign(runtimePath.data());
-    if (const char* v = getenv("WMPF_DATA_DIR")) { if (*v) g_dataDir = v; }
-    if (const char* v = getenv("WMPF_ROOT")) {
-        if (*v) g_rootDir = v;
+    g_runtimeW = Utf8ToWide(g_runtimeA);
+    if (g_runtimeW.empty()) return 4;
+    if (std::string v = GetEnvUtf8(L"WMPF_DATA_DIR"); !v.empty()) { g_dataDir = v; }
+    if (std::string v = GetEnvUtf8(L"WMPF_ROOT"); !v.empty()) {
+        g_rootDir = v;
     }
-    if (const char* v = getenv("WMPF_LOGIN_BUF")) {
-        if (*v) g_loginBufFile = v;
+    if (std::string v = GetEnvUtf8(L"WMPF_LOGIN_BUF"); !v.empty()) {
+        g_loginBufFile = v;
     }
-    if (const char* v = getenv("WMPF_LAUNCH_CFG")) {
-        if (*v) g_launchCfgFile = v;
+    if (std::string v = GetEnvUtf8(L"WMPF_LAUNCH_CFG"); !v.empty()) {
+        g_launchCfgFile = v;
     }
     g_obsSec = ObservationSeconds(getenv("WMPF_OBS"));
     g_noPatch = getenv("WMPF_NO_PATCH") != nullptr;
@@ -731,15 +754,13 @@ int main() {
     SetCurrentDirectoryW(g_runtimeW.c_str());
     // ★ E13：DLL 初始化期可能按 cwd/相对路径找配置（官方 cwd = Application 目录，
     //   我们一直把它设成数据目录）。WMPF_CWD 可覆盖，用于验证 g_err 是否随之变化。
-    if (const char* cwdov = getenv("WMPF_CWD")) {
-        if (cwdov[0]) {
-            std::wstring w(cwdov, cwdov + strlen(cwdov));
-            if (SetCurrentDirectoryW(w.c_str()))
-                printf("[cfg] cwd override -> %s\n", cwdov);
-            else
-                printf("[cfg] cwd override FAILED -> %s\n", cwdov);
-            fflush(stdout);
-        }
+    if (std::string cwdov = GetEnvUtf8(L"WMPF_CWD"); !cwdov.empty()) {
+        std::wstring w = Utf8ToWide(cwdov);
+        if (SetCurrentDirectoryW(w.c_str()))
+            printf("[cfg] cwd override -> %s\n", cwdov.c_str());
+        else
+            printf("[cfg] cwd override FAILED -> %s\n", cwdov.c_str());
+        fflush(stdout);
     }
     std::wstring hostDll = g_runtimeW + L"\\host\\wmpf_host_export_x64.dll";
     HMODULE mod = LoadLibraryW(hostDll.c_str());
@@ -777,12 +798,7 @@ int main() {
     }
 
     g_extraCmd = L" --wmpf_root_dir=\"";
-    {
-        wchar_t wbuf[MAX_PATH * 2];
-        MultiByteToWideChar(CP_UTF8, 0, g_rootDir.c_str(), -1, wbuf,
-                            MAX_PATH * 2);
-        g_extraCmd += wbuf;
-    }
+    g_extraCmd += Utf8ToWide(g_rootDir);
     g_extraCmd += L"\" --enable-applet-v3";
     // CDP：给 BROWSER 加 DevTools 端口（子进程会忽略该开关）
     if (const char* cdpPort = getenv("WMPF_CDP")) {
@@ -870,12 +886,10 @@ int main() {
     // ★ E18 实测：官方 IBC 的 arg3 是 **runtime 目录**
     //   （<yyb>\WmpfRuntime\5.10.7300.414），而我们一直传数据目录。
     //   这里允许用 WMPF_IBC_ROOT 覆盖，用于对齐官方。
-    if (const char* ibcroot = getenv("WMPF_IBC_ROOT")) {
-        if (ibcroot[0]) {
-            root = ibcroot;
-            printf("[ibc] root 覆盖 -> %s\n", ibcroot);
-            fflush(stdout);
-        }
+    if (std::string ibcroot = GetEnvUtf8(L"WMPF_IBC_ROOT"); !ibcroot.empty()) {
+        root = ibcroot;
+        printf("[ibc] root 覆盖 -> %s\n", ibcroot.c_str());
+        fflush(stdout);
     }
     // 功能开关：AppletManagerV3::Initialize 只在 [obj+0x92]==1 时调用
     uint8_t* flags = (uint8_t*)obj;
@@ -1113,12 +1127,18 @@ int main() {
            live.size());
     const char* flow = getenv("WMPF_AUTH_FLOW");
     const bool officialFlow = !flow || strcmp(flow, "legacy") != 0;
+    const char* force = getenv("WMPF_FORCE_LOGIN");
+    const bool forceLogin = force && (!strcmp(force, "1") || !_stricmp(force, "true"));
     bool loginSkipped = false;
-    if (officialFlow && g_authState.status == 0) {
+    if (forceLogin) {
+        printf("[login] force login: current sidecar account buffer is authoritative\n");
+        fflush(stdout);
+    }
+    if (officialFlow && !forceLogin && g_authState.status == 0) {
         loginSkipped = true;
         printf("[login] skip login: GetUserInfo status=0\n");
         fflush(stdout);
-    } else if (officialFlow && g_authState.status == 2) {
+    } else if (officialFlow && !forceLogin && g_authState.status == 2) {
         InterlockedExchange(&g_authState.gotLogin, 0);
         printf("[login] calling AutoLogin slot=5 auth=%p cb=%p ctx=%p\n",
                auth, login_cb, auth_ctx);
@@ -1157,7 +1177,7 @@ int main() {
         }
     }
     if (!loginSkipped) {
-        if (officialFlow && (g_authState.status == 1 || g_authState.status == 2) && live.empty()) {
+        if (officialFlow && (forceLogin || g_authState.status == 1 || g_authState.status == 2) && live.empty()) {
             printf("[login] auth_state=manual_login_required requesting login buffer\n");
             fflush(stdout);
             DWORD deadline = GetTickCount() + 120000;
@@ -1293,8 +1313,7 @@ int main() {
     fflush(stdout);
     int best = 0;
     const ULONGLONG obsBegan = GetTickCount64();
-    const char* closeFileEnv = getenv("WMPF_CLOSE_APPID_FILE");
-    const std::string closeFile = closeFileEnv ? closeFileEnv : "";
+    const std::string closeFile = GetEnvUtf8(L"WMPF_CLOSE_APPID_FILE");
     bool bridgeClosed = false;
     for (ULONGLONG i = 0; ObservationPending(obsBegan, GetTickCount64(), g_obsSec) &&
          InterlockedCompareExchange(&g_hostCloseRequested, 0, 0) == 0; ++i) {
