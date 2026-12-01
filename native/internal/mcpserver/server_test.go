@@ -37,7 +37,11 @@ func TestFrozenCatalogAndLivePolicy(t *testing.T) {
 	}
 	defer cs.Close()
 	list, err := cs.ListTools(ctx, nil)
-	if err != nil || len(list.Tools) != 40 {
+	catalog, _, catErr := contract.Catalog()
+	if catErr != nil {
+		t.Fatal(catErr)
+	}
+	if err != nil || len(list.Tools) != len(catalog) {
 		t.Fatalf("tools: %+v %v", list, err)
 	}
 	frozen, _, _ := contract.Catalog()
@@ -46,6 +50,24 @@ func TestFrozenCatalogAndLivePolicy(t *testing.T) {
 		schemas[tool.Name] = tool.InputSchema
 	}
 	for _, tool := range list.Tools {
+		if tool.Name == "search_mini_programs" {
+			// The source enum is capability-driven: without wx-search.exe the
+			// wechat option must not appear anywhere in the live schema.
+			blob, _ := json.Marshal(tool.InputSchema)
+			var live map[string]any
+			if err := json.Unmarshal(blob, &live); err != nil {
+				t.Fatalf("search schema: %v", err)
+			}
+			props, _ := live["properties"].(map[string]any)
+			src, _ := props["source"].(map[string]any)
+			enum, _ := src["enum"].([]any)
+			for _, v := range enum {
+				if v == "wechat" {
+					t.Fatalf("wechat source must be hidden when the sidecar is absent")
+				}
+			}
+			continue
+		}
 		got, _ := json.Marshal(tool.InputSchema)
 		var a, b any
 		json.Unmarshal(got, &a)
@@ -57,7 +79,8 @@ func TestFrozenCatalogAndLivePolicy(t *testing.T) {
 		}
 	}
 	resources, err := cs.ListResources(ctx, nil)
-	if err != nil || len(resources.Resources) != 4 {
+	_, catalogResources, _ := contract.Catalog()
+	if err != nil || len(resources.Resources) != len(catalogResources) {
 		t.Fatalf("resources: %+v %v", resources, err)
 	}
 	result, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "index", Arguments: map[string]any{"action": "stats"}})
@@ -66,7 +89,7 @@ func TestFrozenCatalogAndLivePolicy(t *testing.T) {
 	}
 	c.Config.Update(ctx, map[string]any{"disabled_tools": []string{"index"}})
 	list, err = cs.ListTools(ctx, nil)
-	if err != nil || len(list.Tools) != 39 {
+	if err != nil || len(list.Tools) != len(catalog)-1 {
 		t.Fatalf("policy list %+v %v", list, err)
 	}
 	result, err = cs.CallTool(ctx, &mcp.CallToolParams{Name: "index"})

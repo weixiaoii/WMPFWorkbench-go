@@ -28,6 +28,8 @@ import (
 	"wmpfworkbench/internal/launch"
 	"wmpfworkbench/internal/loginsvc"
 	"wmpfworkbench/internal/netlog"
+	"wmpfworkbench/internal/netdb"
+	"wmpfworkbench/internal/wechat"
 	"wmpfworkbench/internal/source"
 	"wmpfworkbench/internal/wxapkg"
 )
@@ -105,7 +107,22 @@ func (s *Service) sessionWebsocket(id string) string {
 	for _, row := range s.Sessions() {
 		if sid, _ := row["session_id"].(string); sid == id {
 			ws, _ := row["cdp_websocket"].(string)
-			return ws
+			if ws != "" {
+				return ws
+			}
+			// Two-hop sessions close the bridge applet and clear cdp_websocket,
+			// but cdp_port is still reported. Rebuild the ws from that port so
+			// SelectSession can switch to such a session instead of silently
+			// landing on the active bridge.
+			if port := row["cdp_port"]; port != nil {
+				switch v := port.(type) {
+				case int:
+					return fmt.Sprintf("ws://127.0.0.1:%d", v)
+				case float64:
+					return fmt.Sprintf("ws://127.0.0.1:%d", int(v))
+				}
+			}
+			return ""
 		}
 	}
 	return ""
@@ -378,6 +395,7 @@ type Service struct {
 	Account  *account.Client
 	Local    *catalog.Local
 	Online   *catalog.Online
+	Wechat   *wechat.Searcher
 	Jobs     *wxapkg.Manager
 	LoginSvc *loginsvc.Manager
 	Dump     *dumpclient.Client
@@ -405,6 +423,18 @@ type Service struct {
 	session          *cdp.Session
 	cdpPool          map[string]*cdp.Session
 	activeWS         string
+	// cdpUA caches the user-agent reported by each bridge so a reused
+	// connection can answer cdp_connect without another round-trip.
+	cdpUA map[string]any
+	// connectionCheck is replaced in tests to fake bridge liveness.
+	connectionCheck func(*cdp.Session) bool
+	// breakpoints manages the cdp.breakpoint tool state (breakpoint ids,
+	// event cursor and pause state). It is independent of CDP connections.
+	breakpoints *BreakpointTool
+	fetch       *FetchTool
+	network     *NetworkTool
+	netDB       *netdb.Store
+	maintStop   chan struct{}
 }
 
 func New(p app.Paths) *Service {
@@ -452,7 +482,35 @@ func New(p app.Paths) *Service {
 	})
 	launchClient := launch.New(a)
 	runtimeManager := hostruntime.New(p, cfg, a)
-	svc := &Service{Paths: p, Config: cfg, Account: a, Local: catalog.NewLocal(p), Online: catalog.NewOnline(a), Jobs: wxapkg.New(p, tool), LoginSvc: loginsvc.New(p, cfg), Dump: dump, Exports: export.New(dump), Runtime: runtimeManager, RemoteHome: remoteHome, DumpWorkspace: workspace, twoHop: map[string]twoHopSession{}}
+	svc := &Service{Paths: p, Config: cfg, Account: a, Local: catalog.NewLocal(p), Online: catalog.NewOnline(a), Wechat: &wechat.Searcher{Exe: wechat.Locate(p.Data), Store: remoteHome}, Jobs: wxapkg.New(p, tool), LoginSvc: loginsvc.New(p, cfg), Dump: dump, Exports: export.New(dump), Runtime: runtimeManager, RemoteHome: remoteHome, DumpWorkspace: workspace, twoHop: map[string]twoHopSession{}, breakpoints: newBreakpointTool(), fetch: newFetchTool(), network: newNetworkTool()}
+	if store, err := netdb.Open(filepath.Join(p.Data, "desktop", "network.db")); err == nil {
+		svc.netDB = store
+		svc.maintStop = make(chan struct{})
+		// Capture data is bounded two ways: drop anything older than seven days
+		// and keep at most netMaxRequests rows. Re-checked every hour so a long
+		// running GUI cannot grow the database without limit.
+		go func(stop <-chan struct{}) {
+			prune := func() {
+				ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+				defer cancel()
+				_ = store.Cleanup(ctx, time.Now().Add(-7*24*time.Hour))
+				_ = store.CleanupWSFrames(ctx, time.Now().Add(-7*24*time.Hour))
+				_ = store.CleanupSearchCache(ctx, time.Now().Add(-24*time.Hour))
+				_, _ = store.TrimToLimit(ctx, netMaxRequests)
+			}
+			prune()
+			ticker := time.NewTicker(time.Hour)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-ticker.C:
+					prune()
+				case <-stop:
+					return
+				}
+			}
+		}(svc.maintStop)
+	}
 	svc.Listing = launchClient.ClassifyApp
 	svc.Dynamic = dynamic.New(filepath.Join(p.Data, "desktop", "dynamic"), func() dynamic.CDP {
 		session := svc.current()
@@ -476,6 +534,17 @@ func New(p app.Paths) *Service {
 	return svc
 }
 func (s *Service) Close() {
+	if s.maintStop != nil {
+		close(s.maintStop)
+		s.maintStop = nil
+	}
+	if s.fetch != nil {
+		s.fetch.Stop()
+	}
+	if s.netDB != nil {
+		_ = s.netDB.Close()
+		s.netDB = nil
+	}
 	s.mu.Lock()
 	toClose := []*cdp.Session{}
 	seen := map[*cdp.Session]bool{}
@@ -553,6 +622,31 @@ func integer(args map[string]any, key string) int {
 func boolean(args map[string]any, key string) bool { b, _ := args[key].(bool); return b }
 func (s *Service) current() *cdp.Session { s.mu.Lock(); defer s.mu.Unlock(); return s.session }
 
+// networkStore returns the SQLite-backed network recorder, if it opened.
+func (s *Service) networkStore() *netdb.Store { return s.netDB }
+
+// activeSessionKey identifies the current bridge connection for record grouping.
+func (s *Service) activeSessionKey() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.activeWS
+}
+
+// activeLaunch returns the running session id and appid for the active bridge.
+// Falls back to the bridge address when no session row matches.
+func (s *Service) activeLaunch() (string, string) {
+	ws := s.activeSessionKey()
+	if s.Runtime == nil {
+		return ws, ""
+	}
+	for _, row := range s.Runtime.Sessions() {
+		if row["cdp_websocket"] == ws {
+			return str(row, "session_id"), str(row, "active_appid")
+		}
+	}
+	return ws, ""
+}
+
 // SelectSession switches the active CDP connection to the specified running
 // session without closing connections owned by other concurrent bridges.
 func (s *Service) SelectSession(ctx context.Context, sid string) (map[string]any, error) {
@@ -562,23 +656,56 @@ func (s *Service) SelectSession(ctx context.Context, sid string) (map[string]any
 	}
 	s.mu.Lock()
 	existing := s.cdpPool[ws]
-	if existing != nil {
+	if existing != nil && s.reusable(ctx, existing) {
 		s.activeWS = ws
 		s.session = existing
 		s.mu.Unlock()
 		return map[string]any{"ok": true, "session_id": sid, "cdp_websocket": ws, "reused": true}, nil
 	}
+	if existing != nil {
+		// The pooled bridge is dead (for example a two-hop session whose
+		// launcher closed). Drop it so the switch reports the real state
+		// instead of silently landing on a closed connection.
+		existing.Close()
+		delete(s.cdpPool, ws)
+		if s.session == existing {
+			s.session = nil
+			s.activeWS = ""
+		}
+	}
 	s.mu.Unlock()
 	res, err := s.connect(ctx, ws, "")
 	if err != nil {
-		return nil, err
+		return map[string]any{"ok": false, "session_id": sid, "cdp_websocket": ws,
+			"error": "会话调试桥不可用（可能已关闭）: " + err.Error()}, nil
 	}
 	if m, ok := res.(map[string]any); ok {
 		m["session_id"] = sid
 		m["cdp_websocket"] = ws
+		if available, _ := m["ok"].(bool); !available {
+			if reason, _ := m["error"].(string); reason != "" {
+				m["error"] = "会话调试桥不可用（可能已关闭）: " + reason
+			}
+		}
 		return m, nil
 	}
 	return map[string]any{"ok": true, "session_id": sid, "cdp_websocket": ws}, nil
+}
+
+// reusable reports whether a pooled connection can be switched to. It is a
+// method so tests can stub liveness via connectionCheck.
+func (s *Service) reusable(ctx context.Context, conn *cdp.Session) bool {
+	if conn == nil {
+		return false
+	}
+	if s.connectionCheck != nil {
+		return s.connectionCheck(conn)
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+	defer cancel()
+	_, err := conn.Send(probeCtx, "Runtime.evaluate",
+		map[string]any{"expression": "1", "returnByValue": true}, "")
+	return err == nil
 }
 
 func (s *Service) connForArgs(ctx context.Context, args map[string]any) *cdp.Session {
@@ -605,26 +732,176 @@ func (s *Service) connForArgs(ctx context.Context, args map[string]any) *cdp.Ses
 }
 
 func notConnected() map[string]any { return map[string]any{"ok": false, "error": "先调 cdp_connect"} }
-func (s *Service) Call(ctx context.Context, name string, args map[string]any) (any, error) {
-	switch name {
-	case "search_mini_programs":
-		if str(args, "source") == "online" {
-			out, err := s.Online.Search(ctx, str(args, "keyword"), integer(args, "limit"))
-			if err != nil {
-				return map[string]any{"keyword": str(args, "keyword"), "source": "official_online_search", "grade": "blocked", "error": err.Error()}, nil
+
+// netMaxRequests caps captured requests so the database cannot grow without
+// bound during long sessions; the oldest rows are dropped first.
+const netMaxRequests = 50000
+
+// searchCacheTTL bounds how long a keyword result is served from the local
+// SQLite cache. WeChat's own response carries cache_seconds=600, so ten minutes
+// matches what the service itself considers fresh.
+const searchCacheTTL = 10 * time.Minute
+
+// lookupSearchCache serves a keyword from the local cache when the cached
+// result has at least as many items as the caller asked for. Asking for more
+// than what is cached re-queries the service instead of returning a short list.
+func (s *Service) lookupSearchCache(ctx context.Context, source, keyword string, limit int) (map[string]any, bool) {
+	store := s.networkStore()
+	if store == nil {
+		return nil, false
+	}
+	entry, err := store.GetSearchCache(ctx, source+"|"+keyword, searchCacheTTL)
+	if err != nil || entry == nil {
+		return nil, false
+	}
+	if entry.ItemCount < limit {
+		return nil, false
+	}
+	var items []any
+	if json.Unmarshal(entry.Items, &items) != nil || len(items) < limit {
+		return nil, false
+	}
+	if len(items) > limit {
+		items = items[:limit]
+	}
+	out := map[string]any{
+		"keyword": keyword, "source": source, "grade": "confirmed",
+		"items": items, "count": len(items), "cached": true,
+		"cached_age_seconds": int(time.Since(time.UnixMilli(entry.CreatedMS)).Seconds()),
+		"note_cached":        "本地缓存命中，未重复请求服务端；超过缓存时间后会自动重新获取",
+	}
+	if len(entry.Extra) > 0 {
+		var extra map[string]any
+		if json.Unmarshal(entry.Extra, &extra) == nil {
+			for k, v := range extra {
+				if _, exists := out[k]; !exists && v != nil {
+					out[k] = v
+				}
 			}
-			return out, nil
 		}
-		limit := integer(args, "limit")
-		if limit < 1 || limit > 100 {
-			return nil, errors.New("limit 应为 1–100")
+	}
+	return out, true
+}
+
+// saveSearchCache persists an online search result so identical keywords reuse it.
+func (s *Service) saveSearchCache(ctx context.Context, source, keyword string, payload map[string]any) {
+	store := s.networkStore()
+	if store == nil || payload == nil {
+		return
+	}
+	list, ok := payload["items"].([]any)
+	if !ok || len(list) == 0 {
+		return
+	}
+	raw, err := json.Marshal(list)
+	if err != nil {
+		return
+	}
+	extra, _ := json.Marshal(map[string]any{
+		"note":          payload["note"],
+		"cache_seconds": payload["cache_seconds"],
+	})
+	_ = store.PutSearchCache(ctx, netdb.SearchCacheEntry{
+		Key: source + "|" + keyword, Source: source, Keyword: keyword,
+		Items: raw, ItemCount: len(list), Extra: extra, CreatedMS: time.Now().UnixMilli(),
+	})
+}
+
+func (s *Service) searchMiniPrograms(ctx context.Context, args map[string]any) (any, error) {
+	keyword := str(args, "keyword")
+	limit := integer(args, "limit")
+	if limit < 1 || limit > 100 {
+		limit = 30
+	}
+	source := strings.ToLower(strings.TrimSpace(str(args, "source")))
+	if source == "" {
+		// Wechat is the preferred source when installed; otherwise 应用宝.
+		if s.Wechat != nil && s.Wechat.Available() {
+			source = "wechat"
+		} else {
+			source = "yyb"
 		}
-		items, err := s.Local.Search(ctx, str(args, "keyword"), limit)
+	}
+	// Online sources hit the account's upstream service; a cached result with
+	// enough items is reused instead of re-requesting.
+	online := source == "wechat" || source == "yyb" || source == "online"
+	if online {
+		if hit, ok := s.lookupSearchCache(ctx, source, keyword, limit); ok {
+			return hit, nil
+		}
+	}
+	switch source {
+	case "wechat":
+		if s.Wechat == nil || !s.Wechat.Available() {
+			// The source does not exist without the sidecar; refuse rather than
+			// silently substituting another backend.
+			return map[string]any{"keyword": keyword, "source": "wechat",
+				"grade": "unavailable",
+				"error": "微信搜索不可用：本机未安装 wx-search.exe，该来源不存在"},
+				nil
+		}
+		out, err := s.Wechat.Search(ctx, keyword, limit, s.activeAppID())
+		if err != nil {
+			// Keep whatever partial payload the sidecar produced (code/stage).
+			merged := map[string]any{"keyword": keyword, "source": "wechat",
+				"grade": "blocked", "error": err.Error()}
+			for k, v := range out {
+				if k != "ok" {
+					merged[k] = v
+				}
+			}
+			return merged, nil
+		}
+		out["keyword"] = keyword
+		out["grade"] = "confirmed"
+		out["source"] = "wechat"
+		out["note"] = "微信客户端同源接口（pcmsgchannel），结果与微信「搜索小程序」一致；服务端有风控，请勿连续或批量调用，高频请求可能导致账号被临时限制"
+		// WeChat cards carry no kind; mark them so the UI does not filter them
+		// out as non-mini-program entries.
+		if items, ok := out["items"].([]any); ok {
+			for _, raw := range items {
+				item, ok := raw.(map[string]any)
+				if !ok {
+					continue
+				}
+				if _, exists := item["kind"]; !exists {
+					item["kind"] = "mini_program"
+				}
+				if _, exists := item["match_note"]; !exists {
+					item["match_note"] = "微信搜索结果"
+				}
+			}
+		}
+		s.saveSearchCache(ctx, source, keyword, out)
+		return out, nil
+	case "yyb", "online":
+		out, err := s.Online.Search(ctx, keyword, limit)
+		if err != nil {
+			return map[string]any{"keyword": keyword, "source": "yyb", "grade": "blocked", "error": err.Error()}, nil
+		}
+		out["source"] = "yyb"
+		s.saveSearchCache(ctx, source, keyword, out)
+		return out, nil
+	default: // offline
+		items, err := s.Local.Search(ctx, keyword, limit)
 		grade := "candidate"
 		if len(items) > 0 {
 			grade = "confirmed"
 		}
-		return map[string]any{"keyword": str(args, "keyword"), "hits": len(items), "items": items, "grade": grade, "source": "local_index", "note": "只覆盖本机索引，在线搜索请用 search_mini_programs"}, err
+		return map[string]any{"keyword": keyword, "hits": len(items), "items": items,
+			"grade": grade, "source": "offline",
+			"note": "只覆盖本机已下载索引；在线搜索请把 source 设为 wechat 或 yyb"}, err
+	}
+}
+
+// WechatSearchAvailable reports whether the optional sidecar is usable.
+func (s *Service) WechatSearchAvailable() bool {
+	return s.Wechat != nil && s.Wechat.Available()
+}
+func (s *Service) Call(ctx context.Context, name string, args map[string]any) (any, error) {
+	switch name {
+	case "search_mini_programs":
+		return s.searchMiniPrograms(ctx, args)
 	case "index":
 		return s.index(ctx, args)
 	case "get_app_detail":
@@ -768,7 +1045,8 @@ func (s *Service) Call(ctx context.Context, name string, args map[string]any) (a
 		hop := twoHopSession{RequestedAppID: target, LauncherAppID: target, ListingState: listing.State}
 		if twoHop {
 			if s.BridgeAppID == "" || !app.AppID.MatchString(s.BridgeAppID) {
-				return map[string]any{"ok": false, "grade": "blocked", "reason": "未配置可用的跳板小程序"}, nil
+				return map[string]any{"ok": false, "grade": "blocked",
+					"reason": "未配置可用的跳板小程序（bridge_appid）；请在设置里填入本机已安装小程序的 appid"}, nil
 			}
 			// Arm the native AppID hook before the bridge host is spawned so the
 			// Frida script can read the real target from the system temp dir.
@@ -945,17 +1223,29 @@ func (s *Service) Call(ctx context.Context, name string, args map[string]any) (a
 	case "cdp_connect":
 		base := str(args, "base")
 		if sid := strings.TrimSpace(str(args, "session_id")); sid != "" {
-			if ws := s.sessionWebsocket(sid); ws != "" {
-				base = ws
+			ws := s.sessionWebsocket(sid)
+			if ws == "" {
+				return map[string]any{"ok": false, "error": "会话未就绪或不存在", "session_id": sid}, nil
 			}
+			base = ws
 		}
 		return s.connect(ctx, base, str(args, "target_substr"))
+	case "cdp_select":
+		sid := strings.TrimSpace(str(args, "session_id"))
+		if sid == "" {
+			return map[string]any{"ok": false, "error": "session_id 必填"}, nil
+		}
+		return s.SelectSession(ctx, sid)
 	case "cdp_evaluate":
 		conn := s.connForArgs(ctx, args)
 		if conn == nil {
 			return notConnected(), nil
 		}
-		return conn.Send(ctx, "Runtime.evaluate", map[string]any{"expression": str(args, "expression"), "returnByValue": true, "awaitPromise": false}, "")
+		params := map[string]any{"expression": str(args, "expression"), "awaitPromise": false}
+		if b, ok := args["by_value"].(bool); !ok || b {
+			params["returnByValue"] = true
+		}
+		return conn.Send(ctx, "Runtime.evaluate", params, "")
 	case "cdp_send":
 		if str(args, "method") == "Page.getFrameTree" {
 			return map[string]any{"ok": false, "error": "当前引擎禁用 Page.getFrameTree：已确认帧过滤器缺陷"}, nil
@@ -968,7 +1258,7 @@ func (s *Service) Call(ctx context.Context, name string, args map[string]any) (a
 		if json.Unmarshal([]byte(str(args, "params_json")), &params) != nil {
 			return nil, errors.New("params_json 无效")
 		}
-		value, err := conn.Send(ctx, str(args, "method"), params, "")
+		value, err := conn.Send(ctx, str(args, "method"), params, str(args, "cdp_session_id"))
 		if err != nil {
 			return nil, err
 		}
@@ -1001,6 +1291,27 @@ func (s *Service) Call(ctx context.Context, name string, args map[string]any) (a
 		return out, nil
 	case "cdp_scripts":
 		return s.scripts(ctx, args)
+	case "cdp.breakpoint":
+		tool := s.breakpoints
+		if tool == nil {
+			tool = newBreakpointTool()
+			s.breakpoints = tool
+		}
+		return tool.Call(ctx, s, args)
+	case "console.list":
+		return s.consoleList(ctx, args)
+	case "console.eval":
+		return s.consoleEval(ctx, args)
+	case "fetch":
+		if s.fetch == nil {
+			s.fetch = newFetchTool()
+		}
+		return s.fetch.Call(ctx, s, args)
+	case "network":
+		if s.network == nil {
+			s.network = newNetworkTool()
+		}
+		return s.network.Call(ctx, s, args)
 	case "cloud_capture.install":
 		if s.Dynamic == nil {
 			return nil, errors.New("动态分析未初始化")
@@ -1251,7 +1562,7 @@ func (s *Service) targets(ctx context.Context, base string) (any, error) {
 	return map[string]any{"base": base, "version": version, "targets": targets}, nil
 }
 func (s *Service) preferredCDPBase(base string) string {
-	if base != "" && base != "ws://127.0.0.1:62000" {
+	if base != "" {
 		return base
 	}
 	sessions := s.Sessions()
@@ -1317,6 +1628,20 @@ func (s *Service) connect(ctx context.Context, base, substr string) (any, error)
 	} else {
 		return nil, errors.New("invalid CDP scheme")
 	}
+	// cdp_connect is idempotent: if this bridge is already connected and
+	// healthy, reuse it instead of redialing and tearing down live CDP state
+	// (scripts, Network domains, event buffer). Only mark it active.
+	s.mu.Lock()
+	existing := s.cdpPool[ws]
+	cachedUA := s.cdpUA[ws]
+	s.mu.Unlock()
+	if existing != nil && s.reusable(ctx, existing) {
+		s.mu.Lock()
+		s.activeWS = ws
+		s.session = existing
+		s.mu.Unlock()
+		return map[string]any{"ok": true, "target": target, "version": cachedUA, "reused": true}, nil
+	}
 	conn, err := cdp.Dial(ctx, ws)
 	if err != nil {
 		return map[string]any{"ok": false, "error": "CDP 连接失败"}, nil
@@ -1326,21 +1651,25 @@ func (s *Service) connect(ctx context.Context, base, substr string) (any, error)
 		conn.Close()
 		return nil, err
 	}
+	var response map[string]any
+	json.Unmarshal(version, &response)
+	result, _ := response["result"].(map[string]any)
 	s.mu.Lock()
 	if s.cdpPool == nil {
 		s.cdpPool = map[string]*cdp.Session{}
 	}
+	if s.cdpUA == nil {
+		s.cdpUA = map[string]any{}
+	}
 	previous := s.cdpPool[ws]
 	s.cdpPool[ws] = conn
+	s.cdpUA[ws] = result["value"]
 	s.activeWS = ws
 	s.session = conn
 	s.mu.Unlock()
 	if previous != nil && previous != conn {
 		previous.Close()
 	}
-	var response map[string]any
-	json.Unmarshal(version, &response)
-	result, _ := response["result"].(map[string]any)
 	return map[string]any{"ok": true, "target": target, "version": result["value"]}, nil
 }
 func (s *Service) scripts(ctx context.Context, args map[string]any) (any, error) {

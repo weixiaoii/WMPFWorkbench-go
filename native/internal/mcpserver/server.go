@@ -28,6 +28,39 @@ func result(value any, err error) *mcp.CallToolResult {
 	}
 	return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: string(raw)}}, StructuredContent: structured}
 }
+// shapeSearchTool rewrites the search tool's description and source enum for
+// the current capability set. Without the sidecar the wechat option must not
+// appear at all, so an agent never tries a source that cannot exist.
+func shapeSearchTool(tool contract.Tool, wechatReady bool) contract.Tool {
+	var raw map[string]any
+	if json.Unmarshal(tool.InputSchema, &raw) != nil {
+		return tool
+	}
+	props, _ := raw["properties"].(map[string]any)
+	if props == nil {
+		return tool
+	}
+	source, _ := props["source"].(map[string]any)
+	if source == nil {
+		return tool
+	}
+	if wechatReady {
+		source["enum"] = []any{"wechat", "yyb", "offline", "online", "local"}
+		source["default"] = "wechat"
+		source["description"] = "wechat=微信同源（默认，需 wx-search.exe）；yyb/online=应用宝；offline/local=本机索引"
+		tool.Description = "搜索微信小程序/小游戏，返回 appid 供详情或启动使用。\nsource: wechat(微信同源，默认，需 wx-search.exe) / yyb(应用宝) / offline(本机索引)。\n结果缓存 10 分钟；limit 1–100（微信上限 50）。\n⚠ 联网来源使用真实账号，勿连续或批量调用，可能触发风控限制账号。\n细节见 resource wmpf://reference/search。"
+	} else {
+		source["enum"] = []any{"yyb", "offline", "online", "local"}
+		source["default"] = "yyb"
+		source["description"] = "yyb/online=应用宝；offline/local=本机索引"
+		tool.Description = "搜索微信小程序/小游戏，返回 appid 供详情或启动使用。\nsource: yyb(应用宝，默认) / offline(本机索引)。\n结果缓存 10 分钟；limit 1–100。\n⚠ 联网来源使用真实账号，勿连续或批量调用，可能触发风控限制账号。\n细节见 resource wmpf://reference/search。"
+	}
+	if encoded, err := json.Marshal(raw); err == nil {
+		tool.InputSchema = encoded
+	}
+	return tool
+}
+
 func retired(name string) string {
 	switch name {
 	case "source_export", "dump_source", "dump_source_via_cdp":
@@ -44,9 +77,14 @@ func New(c *core.Service) (*mcp.Server, error) {
 	if err != nil {
 		return nil, err
 	}
+	// The wechat source only exists when the optional sidecar is installed.
+	wechatReady := c != nil && c.WechatSearchAvailable()
 	s := mcp.NewServer(&mcp.Implementation{Name: "wmpf", Version: "0.1.0-native"}, &mcp.ServerOptions{HasTools: true, HasResources: true})
 	for _, frozen := range tools {
 		tool := frozen
+		if tool.Name == "search_mini_programs" {
+			tool = shapeSearchTool(tool, wechatReady)
+		}
 		var schema jsonschema.Schema
 		if err = json.Unmarshal(tool.InputSchema, &schema); err != nil {
 			return nil, err

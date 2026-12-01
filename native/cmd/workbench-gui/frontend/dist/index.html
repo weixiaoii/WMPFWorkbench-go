@@ -5,6 +5,19 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>小程序工作台</title>
 <style>
+/* 来源下拉：容纳「应用宝」这类三字选项，避免文字被挤压 */
+.sourceSelect{min-width:96px;padding:6px 28px 6px 10px;text-align:left;}
+.sourceSelect option{padding:4px 8px;}
+
+/* 搜索条数与结果区：固定高度 + 分页，避免长列表把页面撑开 */
+.limitInput{width:76px;flex:0 0 auto;text-align:center;padding:6px 8px;}
+.resultScroll{max-height:340px;overflow-y:auto;border:1px solid var(--line,#2a2f3a);border-radius:8px;}
+.resultScroll table{margin:0;}
+.resultScroll thead th{position:sticky;top:0;background:var(--panel,#151922);z-index:1;}
+.pager{display:flex;gap:10px;align-items:center;margin-top:8px;}
+.pager button{padding:4px 12px;}
+.pager .muted{margin-left:2px;}
+
 :root{
   --bg:#ffffff; --surface-1:#f5f6f8; --surface-2:#ffffff; --surface-3:#eef1f6;
   --border:#e3e6ec; --divider:#eef1f5;
@@ -107,6 +120,8 @@ progress::-webkit-progress-value{background:var(--accent)}
 .schema{background:var(--log-bg);border:1px solid var(--border);border-radius:4px;padding:8px;margin-top:10px;max-height:170px;overflow:auto;font-family:Consolas,monospace;font-size:11.5px;white-space:pre-wrap;color:var(--log-text)}
 .aboutName{font-size:18px;font-weight:600;color:var(--text-strong)}
 .aboutMeta{color:var(--text-muted);font-size:12px;line-height:1.7}
+.repoLink{color:var(--accent,#4a9eff);text-decoration:none;cursor:pointer;border-bottom:1px dashed currentColor;}
+.repoLink:hover{opacity:.75;}
 .refRow{display:flex;justify-content:space-between;align-items:baseline;gap:10px;padding:4px 0;font-size:12px;border-bottom:1px solid var(--divider)}
 .refRow:last-of-type{border-bottom:0}
 .refName{color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -269,11 +284,20 @@ progress::-webkit-progress-value{background:var(--accent)}
         <p class="subtitle">小程序检索与打开；独立运行一次支持一个调试会话。</p>
         <div class="row" style="margin-bottom:8px">
           <input class="grow" id="keyword" placeholder="输入名称，例如：美团、京东…">
-          <select id="searchSource"><option value="online">在线</option><option value="local">本地</option></select>
-          <button class="primary" id="searchBtn">在线搜索</button>
+          <select id="searchSource" class="sourceSelect"></select>
+          <input class="limitInput" id="searchLimit" type="number" min="1" max="100" value="30"
+                 title="返回条数（1–100；微信接口固定最多 50 条）">
+          <button class="primary" id="searchBtn">搜索</button>
         </div>
-        <table><thead><tr><th>AppID</th><th>名称</th><th style="width:64px">类型</th><th style="width:130px">匹配方式</th><th>版本 / 大小</th><th style="width:70px">操作</th></tr></thead>
-          <tbody id="resultBody"><tr><td colspan="6" class="muted">输入关键词开始搜索</td></tr></tbody></table>
+        <div class="resultScroll">
+          <table><thead><tr><th>AppID</th><th>名称</th><th style="width:64px">类型</th><th style="width:130px">匹配方式</th><th>版本 / 大小</th><th style="width:70px">操作</th></tr></thead>
+            <tbody id="resultBody"><tr><td colspan="6" class="muted">输入关键词开始搜索</td></tr></tbody></table>
+        </div>
+        <div class="pager" id="searchPager" style="display:none">
+          <button id="pagePrev">上一页</button>
+          <span class="muted" id="pageInfo"></span>
+          <button id="pageNext">下一页</button>
+        </div>
         <div class="card" style="margin-top:12px">
           <h2 class="cardTitle">打开并调试</h2>
           <div class="row">
@@ -340,10 +364,12 @@ progress::-webkit-progress-value{background:var(--accent)}
           <div class="row" style="gap:18px;align-items:flex-start">
             <div class="qrBox" id="aboutLogo" style="width:64px;height:64px;margin:0;flex:none"></div>
             <div class="grow">
-              <div class="row" style="gap:8px"><span class="aboutName">小程序工作台</span><span class="pill" id="versionPill">v1.0.6</span></div>
+              <div class="row" style="gap:8px"><span class="aboutName">小程序工作台</span><span class="pill" id="versionPill">v1.0.7</span></div>
               <div class="aboutMeta">开发者  Huo</div>
               <div class="aboutMeta">公众号  荧惑安全</div>
               <div class="aboutMeta">登录、独立启动、CDP 调试与离线解密的一体化工作台。</div>
+              <div class="aboutMeta">开源仓库：<a class="repoLink" href="https://github.com/yiyihuohuo/WMPFWorkbench-go" target="_blank" rel="noopener">github.com/yiyihuohuo/WMPFWorkbench-go</a></div>
+              <div class="aboutMeta">微信搜索（可选组件）：<a class="repoLink" href="https://github.com/yiyihuohuo/wx-search-dist" target="_blank" rel="noopener">github.com/yiyihuohuo/wx-search-dist</a></div>
             </div>
           </div>
         </div>
@@ -714,22 +740,45 @@ async function refreshDumpStatus() {
   try { renderDumpStatus(await api.DumpStatus()); } catch (e) { $('exportDirCurrent').textContent = '读取失败：' + e; }
 }
 
+const SEARCH_PAGE_SIZE = 10;
 function renderResults(payload) {
   const body = $('resultBody');
   if (payload.error || payload.grade === 'blocked') {
+    state.searchItems = [];
+    state.searchPage = 0;
+    updatePager();
     body.innerHTML = '<tr><td colspan="6" class="muted">' + esc(payload.error || '搜索被阻止：请先在“扫码与账号”登录并选择账号') + '</td></tr>';
     return 0;
   }
   const raw = payload.items || payload.list || [];
-  // Official search cards may include software entries; only miniprograms and
-  // minigames are launchable here (game_type 3 = mini program, 2 = mini game).
-  const items = (Array.isArray(raw) ? raw : []).filter(item => item.kind === 'mini_program' || item.kind === 'mini_game' || item.game_type === 2 || item.game_type === 3);
+  // 微信搜索结果不带 kind/game_type，只要有 appid 就按小程序展示
+  const items = (Array.isArray(raw) ? raw : []).filter(item => {
+    if (item.kind === 'mini_program' || item.kind === 'mini_game') return true;
+    if (item.game_type === 2 || item.game_type === 3) return true;
+    if ((item.appid || item.id) && item.game_type === undefined) return true;
+    return false;
+  });
+  state.searchItems = items;
+  state.searchPage = 0;
   if (!items.length) {
+    updatePager();
     body.innerHTML = '<tr><td colspan="6" class="muted">没有小程序/小游戏结果（软件类结果已过滤，显示 0 条）</td></tr>';
     return 0;
   }
+  renderSearchPage();
+  return items.length;
+}
+
+function renderSearchPage() {
+  const body = $('resultBody');
+  const items = state.searchItems || [];
+  const pages = Math.max(1, Math.ceil(items.length / SEARCH_PAGE_SIZE));
+  if (state.searchPage >= pages) state.searchPage = pages - 1;
+  if (state.searchPage < 0) state.searchPage = 0;
+  const from = state.searchPage * SEARCH_PAGE_SIZE;
+  const slice = items.slice(from, from + SEARCH_PAGE_SIZE);
   body.innerHTML = '';
-  items.forEach(item => {
+  slice.forEach(item => {
     const appid = item.appid || item.id || '';
     const kind = item.kind === 'mini_game' || item.game_type === 2 ? '小游戏' : '小程序';
     const match = item.match_note || (item.name_contains_keyword ? '名称包含关键词' : '服务端推荐/其他匹配');
@@ -742,7 +791,19 @@ function renderResults(payload) {
     tr.querySelector('button').addEventListener('click', () => { $('appidInput').value = appid; nav('search'); });
     body.appendChild(tr);
   });
-  return items.length;
+  updatePager();
+}
+
+function updatePager() {
+  const pager = $('searchPager');
+  const items = state.searchItems || [];
+  const pages = Math.max(1, Math.ceil(items.length / SEARCH_PAGE_SIZE));
+  $('pageInfo').textContent = items.length
+    ? `第 ${state.searchPage + 1} / ${pages} 页 · 共 ${items.length} 条`
+    : '';
+  pager.style.display = items.length > SEARCH_PAGE_SIZE ? 'flex' : 'none';
+  $('pagePrev').disabled = state.searchPage <= 0;
+  $('pageNext').disabled = state.searchPage >= pages - 1;
 }
 
 async function refreshLogs() {
@@ -1165,6 +1226,28 @@ function visibleToolNames() {
   return state.tools.filter(t => (state.toolGroup === '全部分组' || t.group === state.toolGroup) &&
     (!keyword || t.name.toLowerCase().includes(keyword) || String(t.description).toLowerCase().includes(keyword))).map(t => t.name);
 }
+// 搜索是异步的：后端立刻返回 task_id，结果通过 search:result 事件送回，
+// 这样微信搜索（可能要换票，最长 30s）不会卡住界面。
+const searchWaiters = new Map();
+function awaitSearchResult(taskId, timeoutMs) {
+  return new Promise(resolve => {
+    if (!taskId) { resolve({ error: '搜索任务创建失败' }); return; }
+    searchWaiters.set(taskId, resolve);
+    setTimeout(() => {
+      if (searchWaiters.has(taskId)) {
+        searchWaiters.delete(taskId);
+        resolve({ error: '等待搜索结果超时' });
+      }
+    }, timeoutMs);
+  });
+}
+if (window.runtime && typeof window.runtime.EventsOn === 'function') {
+  window.runtime.EventsOn('search:result', msg => {
+    if (!msg) return;
+    const done = searchWaiters.get(msg.task_id);
+    if (done) { searchWaiters.delete(msg.task_id); done(msg); }
+  });
+}
 $('searchBtn').addEventListener('click', async () => {
   const keyword = $('keyword').value.trim();
   if (!keyword) { status('请输入关键词'); return; }
@@ -1173,18 +1256,41 @@ $('searchBtn').addEventListener('click', async () => {
     nav('accounts');
     return;
   }
-  $('searchBtn').disabled = true;
+  const btn = $('searchBtn');
+  btn.disabled = true;
   status('正在搜索“' + keyword + '”…', 'busy');
   try {
-    const payload = await api.Search(keyword, $('searchSource').value);
-    const count = renderResults(payload);
-    status(payload.error ? '搜索未完成：' + payload.error : '搜索完成：显示 ' + count + ' 条（已过滤软件类结果）', payload.error ? 'bad' : 'ok');
+    // 没有事件通道时退回同步调用，避免永远等不到结果。
+    const canAsync = !!(window.runtime && typeof window.runtime.EventsOn === 'function');
+    const limit = Math.max(1, Math.min(100, parseInt($('searchLimit').value, 10) || 30));
+    const first = canAsync
+      ? await api.Search(keyword, $('searchSource').value, limit)
+      : await api.SearchBlocking(keyword, $('searchSource').value, limit);
+    let payload = first;
+    if (canAsync && first && first.pending) {
+      const msg = await awaitSearchResult(first.task_id, 90000);
+      payload = msg.result || { error: msg.error || '搜索没有返回结果' };
+    }
+    const count = renderResults(payload || {});
+    status(payload && payload.error
+      ? '搜索未完成：' + payload.error
+      : '搜索完成：共 ' + count + ' 条（每页 ' + SEARCH_PAGE_SIZE + ' 条，已过滤软件类结果）',
+      payload && payload.error ? 'bad' : 'ok');
   } catch (error) {
-    $('resultBody').innerHTML = '<tr><td colspan="5" class="muted">搜索失败：' + esc(String(error)) + '</td></tr>';
+    $('resultBody').innerHTML = '<tr><td colspan="6" class="muted">搜索失败：' + esc(String(error)) + '</td></tr>';
     status('搜索失败：' + error, 'bad');
     logAppend('搜索失败：' + error);
   }
-  $('searchBtn').disabled = false;
+  btn.disabled = false;
+});
+$('pagePrev').addEventListener('click', () => {
+  state.searchPage = Math.max(0, (state.searchPage || 0) - 1);
+  renderSearchPage();
+});
+$('pageNext').addEventListener('click', () => {
+  const pages = Math.max(1, Math.ceil((state.searchItems || []).length / SEARCH_PAGE_SIZE));
+  state.searchPage = Math.min(pages - 1, (state.searchPage || 0) + 1);
+  renderSearchPage();
 });
 $('keyword').addEventListener('keydown', event => { if (event.key === 'Enter') $('searchBtn').click(); });
 $('launchBtn').addEventListener('click', async () => {
@@ -1356,6 +1462,42 @@ function updateNavLabels() {
 }
 window.addEventListener('resize', updateNavLabels);
 window.addEventListener('DOMContentLoaded', bootstrap);
+document.querySelectorAll('a.repoLink').forEach(link => {
+  link.addEventListener('click', event => {
+    event.preventDefault();
+    try { api.OpenURL(link.href); } catch (e) { window.open(link.href, '_blank'); }
+  });
+});
+
+// 初始化搜索来源：微信（可选 sidecar）/ 应用宝 / 离线
+(function initSearchSources(){
+  const apply = async () => {
+    const sel = $('searchSource');
+    if (!sel) return;
+    let caps = null;
+    try { caps = await api.SearchCapabilities(); } catch (e) { caps = null; }
+    const sources = (caps && caps.sources) || [
+      {value:'yyb', label:'应用宝'}, {value:'offline', label:'离线'}
+    ];
+    const usable = sources.filter(s => s.available !== false);
+    if (!usable.length) return;
+    sel.innerHTML = '';
+    for (const src of usable) {
+      const opt = document.createElement('option');
+      opt.value = src.value;
+      opt.textContent = src.label;
+      sel.appendChild(opt);
+    }
+    const hasWechat = usable.some(s => s.value === 'wechat');
+    sel.value = hasWechat ? 'wechat' : usable[0].value;
+    sel.dataset.ready = '1';
+  };
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', apply);
+  } else {
+    apply();
+  }
+})();
 </script>
 <script src="./js/dynamic/common.js"></script>
 <script src="./js/dynamic/capture-common.js"></script>

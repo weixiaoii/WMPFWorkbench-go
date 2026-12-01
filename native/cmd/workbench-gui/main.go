@@ -43,7 +43,7 @@ var assets embed.FS
 //go:embed assets/app_icon.jpg
 var iconData []byte
 
-const appVersion = "1.0.6"
+const appVersion = "1.0.7"
 
 // Repeated log lines are suppressed for this window after their timestamp is
 // removed; the 5s UI poller otherwise turns one failure into hundreds of rows.
@@ -642,20 +642,89 @@ func (b *Backend) QRConfirm(session string) (any, error) {
 	return value, nil
 }
 
-func (b *Backend) Search(keyword, source string) (any, error) {
-	if strings.TrimSpace(keyword) == "" {
+// normalizeSearchSource maps UI/legacy values onto the canonical source names.
+func (b *Backend) normalizeSearchSource(source string) string {
+	switch source {
+	case "local":
+		return "offline"
+	case "online":
+		return "yyb"
+	case "wechat", "yyb", "offline":
+		return source
+	}
+	// No explicit source: prefer wechat when the sidecar exists.
+	if b.svc != nil && b.svc.WechatSearchAvailable() {
+		return "wechat"
+	}
+	return "yyb"
+}
+
+// Search starts a search in the background and returns at once. The result
+// arrives through the "search:result" event, so a slow sidecar (up to 30 s
+// including session renewal) never blocks the UI thread.
+func (b *Backend) Search(keyword, source string, limit int) (any, error) {
+	keyword = strings.TrimSpace(keyword)
+	if keyword == "" {
 		return map[string]any{"items": []any{}, "hits": 0}, nil
 	}
-	if source != "local" {
-		source = "online"
+	if limit < 1 || limit > 100 {
+		limit = 30
 	}
+	source = b.normalizeSearchSource(source)
+	if b.ctx == nil || b.svc == nil {
+		return b.SearchBlocking(keyword, source, limit)
+	}
+	taskID := fmt.Sprintf("search-%d", time.Now().UnixNano())
 	b.logf("搜索：%s（%s）", keyword, source)
-	result, err := b.svc.Call(b.ctx, "search_mini_programs", map[string]any{"keyword": keyword, "source": source, "limit": 30})
+	go func() {
+		result, err := b.svc.Call(b.ctx, "search_mini_programs", map[string]any{
+			"keyword": keyword, "source": source, "limit": limit})
+		payload := map[string]any{"task_id": taskID, "source": source, "keyword": keyword, "limit": limit}
+		if result != nil {
+			payload["result"] = result
+		}
+		if err != nil {
+			payload["error"] = err.Error()
+			b.logErr("搜索小程序", err, "关键词="+keyword)
+		} else {
+			b.logf("搜索完成：%s（%s）", keyword, source)
+		}
+		runtime.EventsEmit(b.ctx, "search:result", payload)
+	}()
+	return map[string]any{"pending": true, "task_id": taskID, "source": source}, nil
+}
+
+// SearchBlocking is the synchronous form, kept for callers without an event
+// bridge (tests, headless use).
+func (b *Backend) SearchBlocking(keyword, source string, limit int) (any, error) {
+	keyword = strings.TrimSpace(keyword)
+	if keyword == "" {
+		return map[string]any{"items": []any{}, "hits": 0}, nil
+	}
+	if limit < 1 || limit > 100 {
+		limit = 30
+	}
+	source = b.normalizeSearchSource(source)
+	result, err := b.svc.Call(b.ctx, "search_mini_programs", map[string]any{
+		"keyword": keyword, "source": source, "limit": limit})
 	if err != nil {
 		b.logErr("搜索小程序", err, "关键词="+keyword)
 		return nil, err
 	}
 	return result, nil
+}
+
+// SearchCapabilities tells the UI which search backends are usable right now.
+func (b *Backend) SearchCapabilities() map[string]any {
+	wechat := b.svc.WechatSearchAvailable()
+	sources := []any{
+		map[string]any{"value": "yyb", "label": "应用宝", "available": true},
+	}
+	if wechat {
+		sources = append([]any{map[string]any{"value": "wechat", "label": "微信", "available": true}}, sources...)
+	}
+	sources = append(sources, map[string]any{"value": "offline", "label": "离线", "available": true})
+	return map[string]any{"wechat": wechat, "sources": sources}
 }
 
 func (b *Backend) Launch(appid, entry string, seconds int, hide bool) (any, error) {
@@ -915,6 +984,9 @@ func (b *Backend) stopDevtoolsFrontendLocked() {
 func (b *Backend) devtoolsFrontendURL(endpoint string) (string, error) {
 	queryEndpoint := cdpEndpointForQuery(endpoint)
 	frontendURL := func(port string) string {
+		// Attach directly to the mini program page target so the Console runs
+		// in the page context (window available) and the Sources panel shows
+		// the program's scripts without an extra browser-level target picker.
 		return "http://127.0.0.1:" + port + "/devtools/inspector.html?ws=" + queryEndpoint
 	}
 	b.mu.Lock()
@@ -944,7 +1016,7 @@ func (b *Backend) devtoolsFrontendURL(endpoint string) (string, error) {
 	}
 	portFile := filepath.Join(profile, "DevToolsActivePort")
 	cmd = exec.Command(browser, "--headless=new", "--disable-gpu", "--no-first-run",
-		"--no-default-browser-check", "--user-data-dir="+profile,
+		"--no-default-browser-check", "--user-data-dir="+profile, "--lang=zh-CN",
 		"--remote-debugging-port=0", "--remote-allow-origins=*", "about:blank")
 	cmd.Stdout, cmd.Stderr = logFile, logFile
 	if err := cmd.Start(); err != nil {

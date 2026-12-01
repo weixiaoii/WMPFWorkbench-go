@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"wmpfworkbench/contract"
 	"wmpfworkbench/internal/app"
 	"wmpfworkbench/internal/core"
 )
@@ -27,8 +28,12 @@ func fixtureBackend(t *testing.T) *Backend {
 func TestToolsTogglePersists(t *testing.T) {
 	b := fixtureBackend(t)
 	tools := b.Tools()
-	if len(tools) != 40 {
-		t.Fatal("expected 38 tools", len(tools))
+	catalog, _, err := contract.Catalog()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(tools) != len(catalog) {
+		t.Fatalf("expected %d tools, got %d", len(catalog), len(tools))
 	}
 	after, err := b.SetTool("cdp_events", false)
 	if err != nil {
@@ -60,7 +65,7 @@ func TestToolsTogglePersists(t *testing.T) {
 
 func TestSearchEmptyKeywordDoesNotHitNetwork(t *testing.T) {
 	b := fixtureBackend(t)
-	out, err := b.Search("  ", "online")
+	out, err := b.Search("  ", "online", 30)
 	if err != nil {
 		t.Fatal(err)
 	}
